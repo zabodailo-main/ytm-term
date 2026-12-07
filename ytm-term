@@ -1,0 +1,3491 @@
+#!/usr/bin/env python3
+"""ytm-term — a lightweight terminal music companion.
+
+Plays YouTube / YouTube Music through mpv + the ytm-music skill's `ytm-ctl` helper,
+and talks about music through `agy -p` with a small custom agent on a cheap model.
+
+Idle guarantee: the main loop blocks in select() with no timeout and the input
+thread blocks in readline, so steady playback costs 0 tokens and ~0 CPU (only
+mpv decoding audio). Activity happens only on track/chapter changes or user input.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import random
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, urlparse
+import urllib.request
+
+try:
+    import readline  # noqa: F401  (line editing + history for input())
+except ImportError:  # pragma: no cover
+    readline = None  # type: ignore[assignment]
+
+APP_DIR = Path(__file__).resolve().parent
+HOME = Path.home()
+CONFIG_PATH = HOME / ".config" / "ytm-term" / "config.json"
+HISTORY_PATH = HOME / ".config" / "ytm-term" / "history"
+TIP_INDEX_PATH = HOME / ".config" / "ytm-term" / "tip_index"
+SESSIONS_LOG_PATH = HOME / ".config" / "ytm-term" / "agy-sessions.jsonl"
+TRANSCRIPTS_DIR = HOME / ".config" / "ytm-term" / "transcripts"
+MAX_TRANSCRIPTS = 50
+URL_CACHE_PATH = HOME / ".config" / "ytm-term" / "url_cache.json"
+MAX_URL_CACHE = 200
+PLAYLISTS_DIR = HOME / ".config" / "ytm-term" / "playlists"
+BRAIN_DIR = HOME / ".gemini" / "antigravity-cli" / "brain"
+NOTES_DIR = HOME / ".cache" / "ytm-ctl" / "notes"  # shared with the ytm-music skill
+SOCKET_PATH = os.environ.get("YTM_MPV_SOCKET", "/tmp/ytm-mpv.sock")  # same socket as ytm-ctl
+ACTIVE_QUEUE_PATH = HOME / ".config" / "ytm-term" / (
+    "active_queue.json" if SOCKET_PATH == "/tmp/ytm-mpv.sock" else f"active_queue_{Path(SOCKET_PATH).stem}.json"
+)
+AGY_ERR = Path("/tmp/ytm-term-agy.err")
+
+DEFAULTS: dict[str, Any] = {
+    "model": "gemini-4-hydrogen-low",
+    "web": True,  # agent may use search_web for liner-notes facts
+    "session": False,  # Session Mode: liner-notes card on every transition
+    "auto_continue": "yt",  # "yt" (YouTube Mix, 0 tokens) | "dj" (agy shortlist) | False
+    "radio": "yt",  # default radio builder: "yt" (0 tokens) | "dj" (AI-curated)
+    "auto_clean": True,  # delete temporary agy conversation after saving transcript locally
+    "ytm_ctl": str(HOME / ".gemini/config/skills/ytm-music/scripts/ytm-ctl"),
+    "ytdlp": shutil.which("yt-dlp") or "/opt/homebrew/bin/yt-dlp",
+    "agy": shutil.which("agy") or str(HOME / ".local/bin/agy"),
+    "history_turns": 4,
+    "debounce": 1.2,
+    "print_timeout": "120s",
+}
+
+# ───────────────────────────── terminal output ──────────────────────────────
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def dim(t: str) -> str: return c("2", t)
+def bold(t: str) -> str: return c("1", t)
+def cyan(t: str) -> str: return c("36", t)
+def green(t: str) -> str: return c("32", t)
+def yellow(t: str) -> str: return c("33", t)
+def red(t: str) -> str: return c("31", t)
+def magenta(t: str) -> str: return c("35", t)
+
+
+PROMPT_PLAIN = "ytm› "
+PROMPT_RL = ("\001\033[36m\002ytm›\001\033[0m\002 " if USE_COLOR else PROMPT_PLAIN)
+PROMPT_RAW = (c("36", "ytm›") + " ") if USE_COLOR else PROMPT_PLAIN
+_out_lock = threading.Lock()
+READING = threading.Event()  # set while the input thread sits in readline
+LAST_SUBMITTED = [""]  # libedit keeps the previous line in its buffer until editing starts
+
+
+def emit(text: str = "") -> None:
+    """Print above the prompt without destroying what the user is typing."""
+    with _out_lock:
+        if not READING.is_set():
+            sys.stdout.write("\r\033[2K" + text + "\n")
+        else:
+            buf = ""
+            if readline is not None:
+                try:
+                    buf = readline.get_line_buffer()
+                except Exception:
+                    buf = ""
+            buf = buf.rstrip("\r\n")
+            if buf == LAST_SUBMITTED[0].rstrip("\r\n"):
+                buf = ""
+            sys.stdout.write("\r\033[2K" + text + "\n" + PROMPT_RAW + buf)
+        sys.stdout.flush()
+
+
+def md_inline(s: str) -> str:
+    """Render **bold** markdown spans as terminal bold; drop stray backticks."""
+    s = re.sub(r"\*\*(.+?)\*\*", lambda m: bold(m.group(1)), s)
+    s = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", lambda m: c("3", m.group(1)), s)
+    return s.replace("`", "")
+
+
+def fmt_time(sec: Any) -> str:
+    if not isinstance(sec, (int, float)):
+        return "--:--"
+    t = max(0, int(sec))
+    h, r = divmod(t, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def parse_dur_sec(s: Any) -> float | None:
+    if isinstance(s, (int, float)):
+        return float(s)
+    if not isinstance(s, str) or ":" not in s:
+        return None
+    try:
+        total = 0.0
+        for part in s.strip().split(":"):
+            total = total * 60 + float(part)
+        return total
+    except ValueError:
+        return None
+
+
+_TS_RE = re.compile(r"(?<!\d)(\d{1,2}:[0-5]\d(?::[0-5]\d)?)(?!\d)")
+
+
+def parse_desc_tracks(desc: Any, duration: float | None = None) -> list[dict[str, Any]]:
+    """Extract timestamped tracklists (e.g. '1) 0:00 - Track') from a YouTube description."""
+    if not isinstance(desc, str) or not desc.strip():
+        return []
+    raw_rows: list[tuple[float, str]] = []
+    for line in desc.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = _TS_RE.search(s)
+        if not m:
+            continue
+        t = parse_dur_sec(m.group(1))
+        if t is None or t < 0 or (isinstance(duration, (int, float)) and duration > 0 and t >= duration):
+            continue
+        if raw_rows and t <= raw_rows[-1][0]:
+            continue
+        before = s[:m.start()].strip()
+        after = s[m.end():].strip()
+        # Strip range end timestamp like "0:00 - 4:46 Title"
+        after = re.sub(r"^[-–—~to\s]*\d{1,2}:[0-5]\d(?::[0-5]\d)?\b", "", after).strip()
+        # Strip closing bracket only when the timestamp itself was wrapped, e.g. "[02:30] Track"
+        if before.endswith(("[", "(")) and after.startswith(("]", ")")):
+            before = before[:-1]
+            after = after[1:]
+        # Clean track number prefixes (e.g. "1)", "01.", "#1") and separator punctuation
+        before_clean = re.sub(r"^[\[(]?#?\d{1,3}[).:\]-]*\s*", "", before).strip(" -–—:|•")
+        after_clean = after.strip(" -–—:|•")
+        if after_clean and (not before_clean or before_clean.isdigit()):
+            title = after_clean
+        elif before_clean and not after_clean:
+            title = before_clean
+        else:
+            title = f"{before_clean} {after_clean}".strip() if (before_clean and after_clean) else (after_clean or before_clean)
+        title = re.sub(r"^[\[(]?#?\d{1,3}[).:\]-]+\s*", "", title).strip(" -–—:|•")
+        if not title:
+            continue
+        raw_rows.append((t, title))
+    if len(raw_rows) < 2 or raw_rows[0][0] > 120:
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, (t, title) in enumerate(raw_rows):
+        t_next = raw_rows[idx + 1][0] if idx + 1 < len(raw_rows) else duration
+        dur_str = fmt_time(t_next - t) if isinstance(t_next, (int, float)) and t_next >= t else ""
+        out.append({"time": t, "title": title, "duration": dur_str or ""})
+    return out
+
+
+def parse_seek(spec: str) -> tuple[float, str]:
+    s = spec.strip()
+    if s.startswith(("+", "-")):
+        return float(s), "relative"
+    if ":" in s:
+        parts = [float(p) for p in s.split(":")]
+        total = 0.0
+        for p in parts:
+            total = total * 60 + p
+        return total, "absolute"
+    return float(s), "absolute"
+
+
+def is_urlish(title: Any) -> bool:
+    return not isinstance(title, str) or not title or title.startswith(("watch?", "http://", "https://"))
+
+
+def short(s: Any, n: int) -> str:
+    s = str(s or "")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ───────────────────────────── notes cache (shared) ─────────────────────────
+
+def video_id(url: str | None) -> str | None:
+    if not url:
+        return None
+    p = urlparse(url)
+    vid = parse_qs(p.query).get("v", [None])[0]
+    if not vid and p.netloc.endswith("youtu.be"):
+        vid = p.path.lstrip("/").split("/")[0] or None
+    return vid if vid and re.fullmatch(r"[A-Za-z0-9_-]{6,32}", vid) else None
+
+
+def notes_key(url: str) -> str:
+    """Same key scheme as ytm-ctl so album notes written by the skill are reused."""
+    vid = video_id(url)
+    return f"yt_{vid}" if vid else f"h_{hashlib.sha256(url.strip().encode()).hexdigest()[:16]}"
+
+
+def notes_read(key: str) -> str | None:
+    path = NOTES_DIR / f"{key}.json"
+    try:
+        notes = json.loads(path.read_text(encoding="utf-8")).get("notes")
+        return notes if isinstance(notes, str) and notes.strip() else None
+    except (OSError, ValueError):
+        return None
+
+
+def notes_write(key: str, notes: str, label: str) -> None:
+    try:
+        NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {"key": label, "updated_at": datetime.now(timezone.utc).isoformat(), "notes": notes.strip()}
+        (NOTES_DIR / f"{key}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clean_description(raw: Any, max_chars: int = 700) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    lines = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s or re.match(r"^(https?://|www\.)", s) or re.search(r"(instagram|facebook|twitter|patreon|discord|spotify|merch|subscribe)", s, re.I):
+            continue
+        lines.append(s)
+    text = "\n".join(lines).strip()
+    return (text[:max_chars] + " …") if len(text) > max_chars else (text or None)
+
+
+# ───────────────────────────── mpv IPC client ───────────────────────────────
+
+class Mpv:
+    """Persistent mpv JSON-IPC connection: synchronous requests + observed events."""
+
+    OBSERVED = ("playlist-pos", "media-title", "chapter", "eof-reached", "pause", "speed", "seek")
+    STATUS_PROPS = ("media-title", "pause", "time-pos", "duration", "volume", "mute", "speed",
+                    "loop-file", "loop-playlist",
+                    "playlist-pos", "playlist-count", "chapter", "chapters", "chapter-metadata/title", "path")
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.sock: socket.socket | None = None
+        self.buf = b""
+        self.rid = 1000
+        self.events: deque[dict[str, Any]] = deque()
+
+    # connection -------------------------------------------------------------
+    def connect(self) -> bool:
+        self.close()
+        if not os.path.exists(self.path):
+            return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(1.0)
+            s.connect(self.path)
+        except OSError:
+            return False
+        self.sock, self.buf = s, b""
+        try:
+            for i, prop in enumerate(self.OBSERVED, 1):
+                self._send({"command": ["observe_property", i, prop]})
+        except OSError:
+            self.close()
+            return False
+        return True
+
+    def ensure(self) -> bool:
+        return self.sock is not None or self.connect()
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def _dead(self) -> None:
+        self.close()
+        self.events.append({"event": "shutdown"})
+
+    def _send(self, obj: dict[str, Any]) -> None:
+        assert self.sock is not None
+        self.sock.sendall((json.dumps(obj) + "\n").encode())
+
+    def _lines(self) -> list[dict[str, Any]]:
+        out = []
+        while b"\n" in self.buf:
+            raw, self.buf = self.buf.split(b"\n", 1)
+            try:
+                out.append(json.loads(raw))
+            except ValueError:
+                continue
+        return out
+
+    # events -----------------------------------------------------------------
+    def pump(self) -> None:
+        """Called when select() says the socket is readable."""
+        if self.sock is None:
+            return
+        try:
+            self.sock.settimeout(0.5)
+            chunk = self.sock.recv(65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            self._dead()
+            return
+        self.buf += chunk
+        for msg in self._lines():
+            if "event" in msg:
+                self.events.append(msg)
+
+    # requests ---------------------------------------------------------------
+    def request_many(self, cmds: list[list[Any]], timeout: float = 2.0) -> list[dict[str, Any] | None]:
+        if not self.ensure():
+            return [None] * len(cmds)
+        ids = []
+        try:
+            payload = ""
+            for cmd in cmds:
+                self.rid += 1
+                ids.append(self.rid)
+                payload += json.dumps({"command": cmd, "request_id": self.rid}) + "\n"
+            assert self.sock is not None
+            self.sock.sendall(payload.encode())
+            results: dict[int, dict[str, Any]] = {}
+            deadline = time.monotonic() + timeout
+            while len(results) < len(ids):
+                for msg in self._lines():
+                    rid = msg.get("request_id")
+                    if rid in ids:
+                        results[rid] = msg
+                    elif "event" in msg:
+                        self.events.append(msg)
+                if len(results) >= len(ids):
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self.sock.settimeout(rem)
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    self._dead()
+                    break
+                self.buf += chunk
+            return [results.get(i) for i in ids]
+        except OSError:
+            self._dead()
+            return [None] * len(cmds)
+
+    def cmd(self, *args: Any) -> bool:
+        r = self.request_many([list(args)])[0]
+        return bool(r and r.get("error") == "success")
+
+    def props(self, names: tuple[str, ...] = STATUS_PROPS) -> dict[str, Any]:
+        res = self.request_many([["get_property", n] for n in names])
+        return {n: (r.get("data") if r and r.get("error") == "success" else None) for n, r in zip(names, res)}
+
+    def get(self, name: str) -> Any:
+        return self.props((name,)).get(name)
+
+
+# ───────────────────────────── background jobs ──────────────────────────────
+
+class Job:
+    """A subprocess whose stdout is multiplexed into the main select() loop."""
+
+    def __init__(self, kind: str, argv: list[str], on_done: Callable[[int, str], None],
+                 cwd: str | None = None, merge_stderr: bool = True) -> None:
+        self.kind = kind
+        self.on_done = on_done
+        self.out = bytearray()
+        self.started = time.monotonic()
+        stderr: Any = subprocess.STDOUT if merge_stderr else open(AGY_ERR, "wb")
+        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+                                     cwd=cwd, start_new_session=True)
+        if not merge_stderr:
+            stderr.close()
+        assert self.proc.stdout is not None
+        self.fd = self.proc.stdout.fileno()
+
+    def read(self) -> bool:
+        """Read available output; return True when the process has finished."""
+        try:
+            chunk = os.read(self.fd, 65536)
+        except OSError:
+            chunk = b""
+        if chunk:
+            self.out += chunk
+            return False
+        self.close_pipe()
+        self.proc.wait()
+        return True
+
+    def close_pipe(self) -> None:
+        if self.proc.stdout is not None and not self.proc.stdout.closed:
+            try:
+                self.proc.stdout.close()
+            except OSError:
+                pass
+
+    def kill(self) -> None:
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        self.close_pipe()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+# ───────────────────────────── the application ──────────────────────────────
+
+HELP = f"""{bold('Playback (local, 0 tokens)')}
+  play <query|url>   search + queue top 5        album <query>   one chaptered full-album video
+  radio [yt|dj] [q]  build ~18-track radio (from current queue or seed/prompt; default yt)
+  add <query|N>      append to queue             search <query>  list 5 results, then type 1-5
+  t | pause | resume toggle / pause / resume     n | b           next / previous queue item
+  ] | [  | ch N      next / prev / jump chapter  ch list         list chapters
+  . | ,  | > | < [N] seek ±15s (or ±Ns) · seek X  = | - [N] | v [X]  vol ±5/char (===, ---) / set 0-130
+  q | ls  | jump N   show queue (then type N or 'jump N' to play)  rm N | shuffle | unshuffle
+  pl [save|load|add|rm]  manage local saved playlists ('save <name>' / 'load <name|N>', 0 tok)
+  m | mute | speed X | loop file|all|off         stop            stop playback
+  s | <enter>        status line
+{bold('Companion (agy, costs tokens)')}
+  <anything else>    talk to the DJ (recommendations, questions, "play something like …")
+  ?<text>            force a DJ request even if it looks like a command
+  info | info!       liner-notes card for current track (cached / refresh)
+  session on|off     cards on every track/chapter change
+  continue yt|dj|off end-of-queue up-next & auto-play option 1 (yt = 0-tok Mix, default)
+  opt [N]            show or choose continuation option N (1 = default)
+  web on|off         allow the DJ to verify facts with search_web
+  autoclean on|off   auto-delete agy -p conversations after saving transcript locally
+  models | model [N|id]  list numbered models to pick from, or switch directly
+  tokens             show token usage
+  log [N|all|list|hist|clean|id]  full agy session log (Ctrl+O style) or clean leftover IDs
+  {bold('App')}
+  ? | <cmd> ? | Tab  show available commands/options | autocomplete commands & args
+  help | quit (music keeps playing) | quit! (stop music and quit) | Ctrl-C cancels a DJ call"""
+
+CMD_SPEC: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "play": ("play <query|url>", "search YouTube and queue top 5", ()),
+    "album": ("album <query>", "one chaptered full-album video", ()),
+    "radio": ("radio [yt|dj] [query]", "build ~18-track radio from current queue or prompt", ("yt", "dj", "mode")),
+    "search": ("search <query>", "list 5 results (type 1-5 to play)", ()),
+    "add": ("add <query|url|N>", "append track or search result N to queue", ()),
+    "pl": ("pl [list|save|load|add|rm] <name|N>", "manage local saved playlists (0 tokens)", ("list", "save", "load", "add", "rm")),
+    "playlists": ("playlists", "list saved local playlists (pick by number)", ()),
+    "save": ("save <name>", "save current queue locally (0 tokens)", ()),
+    "load": ("load <name|N>", "load saved playlist locally (0 tokens)", ()),
+    "q": ("q | ls", "show flattened queue (chapters & loop/shuffle flags)", ()),
+    "ls": ("ls", "show flattened queue (alias for q)", ()),
+    "jump": ("jump <N>", "jump to flattened queue index N", ()),
+    "rm": ("rm <N>", "remove queue item or individual chapter N", ()),
+    "shuffle": ("shuffle [off]", "shuffle across all tracks and chapters", ("off",)),
+    "unshuffle": ("unshuffle", "restore natural queue order", ()),
+    "n": ("n | next", "next track or chapter in queue", ()),
+    "b": ("b | prev", "previous track or chapter in queue", ()),
+    "ch": ("ch list|<idx|+N|-N>", "list or jump chapters", ("list",)),
+    "t": ("t", "toggle pause / resume", ()),
+    "pause": ("pause", "pause playback", ()),
+    "resume": ("resume", "resume playback", ()),
+    "stop": ("stop", "stop playback", ()),
+    "seek": ("seek <+N|-N|mm:ss>", "seek relative seconds or timestamp", ("+15", "-15", "+30", "-30", "0:00")),
+    "v": ("v [0-130|+N|-N]", "show or set volume", ("50", "70", "100", "+10", "-10")),
+    "m": ("m | mute", "toggle mute", ()),
+    "speed": ("speed [0.25-4.0]", "show or set playback speed", ("0.75", "1.0", "1.25", "1.5", "2.0")),
+    "loop": ("loop file|all|off", "repeat track/chapter, queue, or off", ("file", "all", "off")),
+    "s": ("s", "show playback status line", ()),
+    "info": ("info", "liner-notes card for current track", ()),
+    "info!": ("info!", "regenerate liner-notes card (ignore cache)", ()),
+    "session": ("session on|off", "auto liner-notes card on transitions", ("on", "off")),
+    "continue": ("continue yt|dj|off", "end-of-queue shortlist mode", ("yt", "dj", "off")),
+    "opt": ("opt [N]", "show or pick continuation option N", ()),
+    "web": ("web on|off", "allow search_web fact checks for DJ", ("on", "off")),
+    "autoclean": ("autoclean on|off", "delete temp agy sessions after saving locally", ("on", "off")),
+    "models": ("models", "list available agy models", ()),
+    "model": ("model [<N|id>|list]", "show or switch agy model", ("list",)),
+    "log": ("log [N|all|list|hist|clean|id]", "inspect saved DJ transcripts", ("list", "all", "hist", "clean")),
+    "tokens": ("tokens", "show session DJ call & token count", ()),
+    "help": ("help", "show full command reference", ()),
+    "quit": ("quit", "exit ytm-term (music keeps playing)", ()),
+    "quit!": ("quit!", "exit ytm-term and stop music", ()),
+}
+CMD_ALIASES: dict[str, str] = {
+    "playlist": "pl", "vol": "v", "volume": "v", "mute": "m",
+    "next": "n", "prev": "b", "chapter": "ch", "queue": "q",
+    "logs": "log", "toggle": "t", "p": "t", "h": "help",
+    "exit": "quit", "exit!": "quit!",
+}
+CMD_NEEDS_ARG: set[str] = {
+    "play", "album", "radio", "search", "add", "pl", "save", "load",
+    "jump", "rm", "ch", "seek", "v", "speed", "loop", "session",
+    "continue", "opt", "web", "autoclean", "model", "log",
+}
+
+
+class App:
+    def __init__(self) -> None:
+        self.cfg = dict(DEFAULTS)
+        try:
+            self.cfg.update(json.loads(CONFIG_PATH.read_text()))
+        except (OSError, ValueError):
+            pass
+        self.mpv = Mpv(SOCKET_PATH)
+        self.jobs: list[Job] = []
+        self.inq: queue.Queue[str | None] = queue.Queue()
+        self.cbq: queue.Queue[Callable[[], None]] = queue.Queue()
+        self.wake_r, self.wake_w = os.pipe()
+        self.handled = threading.Event()
+        self.handled.set()
+        self.quitting = False
+        self.stopped_by_user = False
+        self.user_stopped = False
+        # event / transition state
+        self.init_seen: set[str] = set()
+        self.last_vals: dict[str, Any] = {}
+        self.pending: set[str] = set()
+        self.deadline: float | None = None
+        self.last_key: tuple[Any, ...] | None = None
+        self.loading = False  # a `play` job is replacing mpv; suppress stop noise
+        # companion state
+        self.history: deque[tuple[str, str]] = deque(maxlen=int(self.cfg["history_turns"]))
+        self.results: list[dict[str, Any]] = []
+        self.options: list[tuple[str, str]] = []
+        self.opt_urls: dict[int, str] = {}
+        self.opt_choice = 0
+        self.opt_chapters = True
+        self.opt_source = "yt"
+        self.opt_for: str | None = None  # path the shortlist was built for
+        self.opt_queued_idx: int | None = None
+        self.opt_queued_choice: int | None = None
+        self.played_vids: set[str] = set()
+        self.tok_total = 0
+        self.tok_calls = 0
+        self.dj_log: list[dict[str, Any]] = []
+        self.url_meta: dict[str, dict[str, str]] = {}
+        self.url_chapters: dict[str, dict[str, Any]] = {}
+        self.probed_urls: set[str] = set()
+        self.probing_urls: set[str] = set()
+        self.pending_shuffle = False
+        self.queue_order: list[tuple[int, int | None]] | None = None
+        self.removed_items: set[tuple[int, int | None]] = set()
+        self.shuffled = False
+        self.nav_target: tuple[int, int | None] | None = None
+        self.pending_chapter: tuple[int, int, float | None] | None = None
+        self.active_vitem: tuple[int, int | None] | None = None
+        self.vtrack_deadline: float | None = None
+        self.available_models: list[tuple[str, str]] | None = None
+        self.pick_mode: str | None = None
+        self.after_play: list[str] = []
+        self.after_play_fn: Callable[[], None] | None = None
+        self.url_ts: dict[str, float] = {}
+        self.saved_playlists: list[dict[str, Any]] = []
+        self._comp_queue: list[tuple[int, str]] = []
+        self._comp_chapters: list[tuple[int, str]] = []
+        self._comp_matches: list[str] = []
+        self._load_url_cache()
+
+    @staticmethod
+    def _build_tips() -> list[str]:
+        """Auto-generate startup tips from README.md Commands/Notes, falling back to HELP."""
+        tips: list[str] = []
+        readme = APP_DIR / "README.md"
+        if readme.is_file():
+            try:
+                section = ""
+                group = ""
+                for raw in readme.read_text(encoding="utf-8").splitlines():
+                    s = raw.strip()
+                    if s.startswith("## "):
+                        section = s[3:].strip()
+                        group = ""
+                        continue
+                    if section == "Commands" and s.startswith("|"):
+                        cells = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
+                        if len(cells) >= 2:
+                            left = cells[0].replace("\\|", "|").replace("`", "").strip()
+                            right = cells[1].replace("\\|", "|").replace("`", "").strip()
+                            if not left or set(left) <= {"-", ":"}:
+                                continue
+                            if not right:
+                                group = "0-tok" if "0 tokens" in left else ("DJ" if "agy" in left else left)
+                                continue
+                            tag = f"[{group}] " if group else ""
+                            tips.append(f"{tag}{left} — {right}")
+                    elif section in ("Run", "Commands") and s and not s.startswith(("#", "|", "```", "ytm-term")):
+                        tips.append(s.replace("`", ""))
+            except OSError:
+                pass
+        if not tips:
+            plain_help = re.sub(r"\x1b\[[0-9;]*m", "", HELP)
+            for ln in plain_help.splitlines():
+                s = ln.strip()
+                if s and not s.endswith(")") and not s.startswith(("Playback", "Companion", "App")):
+                    tips.append(re.sub(r"\s{2,}", " — ", s, count=1))
+        return tips or ["Type 'help' for all playback and DJ commands."]
+
+    @classmethod
+    def _next_tip(cls) -> str:
+        tips = cls._build_tips()
+        idx = 0
+        try:
+            idx = (int(TIP_INDEX_PATH.read_text(encoding="utf-8").strip()) + 1) % len(tips)
+        except (OSError, ValueError):
+            pass
+        try:
+            TIP_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+            TIP_INDEX_PATH.write_text(str(idx), encoding="utf-8")
+        except OSError:
+            pass
+        return tips[idx]
+
+    # ── loop ────────────────────────────────────────────────────────────────
+    def run(self) -> None:
+        tty_state = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
+        self._load_history()
+        self._setup_readline()
+        print(bold("ytm-term") + dim(f"  · model {self.cfg['model']} · web {'on' if self.cfg['web'] else 'off'}"
+                                     f" · session {'on' if self.cfg['session'] else 'off'} · 'help' for commands"))
+        width = min(76, max(44, shutil.get_terminal_size((76, 24)).columns))
+        ruler = dim("#" * width)
+        tip_body = textwrap.fill(self._next_tip(), width=width, initial_indent="  Tip: ", subsequent_indent="       ")
+        print(ruler)
+        print(dim(tip_body))
+        print(ruler)
+        if self.mpv.connect():
+            self._restore_active_queue()
+            self._sync_queue()
+            self.announce(force=True)
+        threading.Thread(target=self._input_loop, daemon=True).start()
+        try:
+            while not self.quitting:
+                fds: list[Any] = [self.wake_r] + [j.fd for j in self.jobs]
+                if self.mpv.sock is not None:
+                    fds.append(self.mpv.sock)
+                deadlines = [d for d in (self.deadline, self.vtrack_deadline) if d is not None]
+                timeout = None if not deadlines else max(0.0, min(deadlines) - time.monotonic())
+                try:
+                    ready, _, _ = select.select(fds, [], [], timeout)
+                except KeyboardInterrupt:
+                    self.on_ctrl_c()
+                    continue
+                for fd in ready:
+                    if fd == self.wake_r:
+                        os.read(self.wake_r, 4096)
+                        while not self.cbq.empty():
+                            self.safe(self.cbq.get())
+                        while not self.inq.empty():
+                            line = self.inq.get()
+                            if line is None:
+                                self.quitting = True
+                                break
+                            self.safe(self.handle_line, line)
+                            self.handled.set()
+                    elif self.mpv.sock is not None and fd is self.mpv.sock:
+                        self.mpv.pump()
+                    else:
+                        for job in list(self.jobs):
+                            if job.fd == fd and job.read():
+                                self.jobs.remove(job)
+                                self.safe(job.on_done, job.proc.returncode, job.out.decode("utf-8", "replace"))
+                self.process_events()
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    self.deadline = None
+                    self.safe(self.fire_transition)
+                if self.vtrack_deadline is not None and time.monotonic() >= self.vtrack_deadline:
+                    self.vtrack_deadline = None
+                    self.safe(self._on_vtrack_boundary)
+        finally:
+            for job in self.jobs:
+                if job.kind == "clean":
+                    try:
+                        job.proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        job.kill()
+                else:
+                    job.kill()
+            mpv_connected = self.mpv.sock is not None
+            self._save_active_queue()
+            self._save_url_cache()
+            self.mpv.close()
+            for fd in (self.wake_r, self.wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._save_history()
+            if tty_state is not None:
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, tty_state)
+            sys.stdout.write("\r\033[2K" + dim(
+                "bye — playback stopped\n" if self.stopped_by_user else
+                ("bye — music keeps playing (use 'quit!' to stop it)\n" if mpv_connected else "bye\n")))
+            sys.stdout.flush()
+
+    def safe(self, fn: Callable[..., Any], *a: Any) -> None:
+        try:
+            fn(*a)
+        except KeyboardInterrupt:
+            self.on_ctrl_c()
+        except Exception as exc:  # keep the player alive no matter what
+            emit(red(f"error: {exc}"))
+
+    def _input_loop(self) -> None:
+        while True:
+            # wait until the main loop finished handling the previous line, so its
+            # synchronous output lands before our prompt is drawn
+            self.handled.wait()
+            self.handled.clear()
+            READING.set()
+            try:
+                line = input(PROMPT_RL)
+            except EOFError:
+                READING.clear()
+                self.inq.put(None)
+                os.write(self.wake_w, b"x")
+                return
+            except KeyboardInterrupt:
+                READING.clear()
+                self.handled.set()
+                continue
+            READING.clear()
+            LAST_SUBMITTED[0] = line
+            self.inq.put(line)
+            os.write(self.wake_w, b"x")
+
+    def _load_history(self) -> None:
+        if readline is None:
+            return
+        try:
+            readline.read_history_file(HISTORY_PATH)
+        except OSError:
+            pass
+        readline.set_history_length(500)
+
+    def _save_history(self) -> None:
+        if readline is None:
+            return
+        try:
+            HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            readline.write_history_file(HISTORY_PATH)
+        except OSError:
+            pass
+
+    def _setup_readline(self) -> None:
+        """Enable Tab autocompletion (libedit on macOS or GNU readline)."""
+        if readline is None:
+            return
+        readline.set_completer_delims(" \t\n")
+        if "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+
+        def completer(text: str, state: int) -> str | None:
+            if state == 0:
+                try:
+                    buf = readline.get_line_buffer()
+                except Exception:
+                    buf = text
+                self._comp_matches = self._complete_candidates(buf, text)
+            return self._comp_matches[state] if state < len(self._comp_matches) else None
+
+        readline.set_completer(completer)
+
+    def _complete_candidates(self, buf: str, text: str) -> list[str]:
+        """Compute context-aware Tab completion candidates without touching mpv IPC."""
+        s = buf.lstrip()
+        if " " not in s and "\t" not in s:
+            matches = [c for c in CMD_SPEC if c.startswith(text)]
+            if len(matches) == 1 and matches[0] in CMD_NEEDS_ARG:
+                return [matches[0] + " "]
+            return matches
+
+        parts = s.split()
+        trailing_ws = buf.endswith((" ", "\t"))
+        arg_idx = len(parts) if trailing_ws else max(0, len(parts) - 1)
+        cmd = CMD_ALIASES.get(parts[0].lower(), parts[0].lower())
+        cands: list[str] = []
+
+        if arg_idx == 1:
+            if cmd in CMD_SPEC and CMD_SPEC[cmd][2]:
+                cands.extend(CMD_SPEC[cmd][2])
+            if cmd == "pl":
+                for pl_rec in self._read_playlists():
+                    stem = pl_rec["_path"].stem
+                    if stem not in cands:
+                        cands.append(stem)
+            elif cmd in ("save", "load"):
+                cands = [pl_rec["_path"].stem for pl_rec in self._read_playlists()]
+            elif cmd in ("jump", "rm"):
+                cands = [str(i) for i, _ in self._comp_queue]
+            elif cmd == "ch":
+                cands = ["list"] + [str(i) for i, _ in self._comp_chapters]
+            elif cmd == "add":
+                cands = [str(i) for i in range(1, len(self.results) + 1)]
+            elif cmd == "opt":
+                cands = [str(i) for i in range(1, len(self.options) + 1)]
+            elif cmd == "model":
+                cands = ["list"] + [m[0] for m in (self.available_models or [])]
+                if self.cfg.get("model") and self.cfg["model"] not in cands:
+                    cands.append(str(self.cfg["model"]))
+        elif arg_idx == 2:
+            sub = parts[1].lower()
+            if cmd == "pl" and sub in ("load", "l", "play", "add", "a", "append", "rm", "del", "delete", "remove", "save", "s"):
+                cands = [pl_rec["_path"].stem for pl_rec in self._read_playlists()]
+            elif cmd == "radio" and sub == "mode":
+                cands = ["yt", "dj"]
+
+        matches = [c for c in cands if c.startswith(text)]
+        if len(matches) == 1 and arg_idx == 1 and cmd == "pl" and matches[0] in ("save", "load", "add", "rm"):
+            return [matches[0] + " "]
+        return matches
+
+    def _current_setting_note(self, cmd: str) -> str:
+        if cmd == "loop" and self.mpv.ensure():
+            p = self.mpv.props(("loop-file", "loop-playlist"))
+            lf, lp = p.get("loop-file"), p.get("loop-playlist")
+            cur = "file" if lf not in (None, False, "no") else ("all" if lp not in (None, False, "no") else "off")
+            return f"current: {cur}"
+        if cmd == "radio":
+            return f"default: {self._radio_mode()}"
+        if cmd == "session":
+            return f"current: {'on' if self.cfg.get('session') else 'off'}"
+        if cmd == "continue":
+            return f"current: {self._continue_mode() or 'off'}"
+        if cmd == "web":
+            return f"current: {'on' if self.cfg.get('web') else 'off'}"
+        if cmd == "autoclean":
+            return f"current: {'on' if self.cfg.get('autoclean') else 'off'}"
+        if cmd == "model":
+            return f"current: {self.cfg.get('model')}"
+        return ""
+
+    def show_context_help(self, prefix: str) -> bool:
+        """Display available commands or sub-options for '?' / '<cmd> ?' (0 tokens)."""
+        s = prefix.strip()
+        if not s:
+            pls = self._read_playlists()
+            pl_note = f" ({len(pls)} saved)" if pls else ""
+            lines = [
+                bold("Commands") + dim("  (Tab to autocomplete · '<cmd> ?' for command options · '?<text>' asks the DJ)"),
+                f"  {cyan('Playback')}   play  album  radio [yt|dj|mode]  add  search  t|pause|resume  stop  n|b  ch  .|,|seek  =|-|v  m  speed  loop",
+                f"  {cyan('Queue/PL')}   q|ls  jump  rm  shuffle|unshuffle  pl [list|save|load|add|rm]{pl_note}  save  load",
+                f"  {cyan('DJ & App')}   info|info!  session  continue  opt  web  autoclean  models|model  log  tokens  s  help  quit|quit!",
+            ]
+            emit("\n".join(lines))
+            return True
+
+        parts = s.split()
+        raw = parts[0].lower()
+        cmd = CMD_ALIASES.get(raw, raw)
+        if cmd not in CMD_SPEC:
+            return False
+
+        usage, desc, subopts = CMD_SPEC[cmd]
+        note = self._current_setting_note(cmd)
+        head = f"{bold(usage)}  {desc}" + (dim(f"  ({note})") if note else "")
+        lines = [head]
+        sub = parts[1].lower() if len(parts) > 1 else ""
+
+        if cmd == "pl" or cmd in ("save", "load"):
+            if cmd == "pl" and not sub:
+                lines.append("  subcommands: list | save <name> | load <name|N> | add <name|N> | rm <name|N>")
+            pls = self._read_playlists()
+            if pls:
+                preview = ", ".join(f"{i}:{p.get('name', p['_path'].stem)}" for i, p in enumerate(pls[:12], 1))
+                more = f" … +{len(pls) - 12}" if len(pls) > 12 else ""
+                lines.append("  playlists:   " + preview + more)
+            else:
+                lines.append(dim("  playlists:   (none saved yet — use 'pl save <name>')"))
+        elif cmd == "radio" and sub == "mode":
+            lines.append("  options:     yt (YouTube Mix, 0 tokens) | dj (AI-curated)")
+        elif cmd in ("jump", "rm"):
+            if not self._comp_queue and self.mpv.ensure():
+                self._sync_queue()
+            if self._comp_queue:
+                for i, t in self._comp_queue[:12]:
+                    lines.append(f"  {i:>2}  {short(t, 66)}")
+                if len(self._comp_queue) > 12:
+                    lines.append(dim(f"  … +{len(self._comp_queue) - 12} more (run 'q' for full queue)"))
+            else:
+                lines.append(dim("  queue empty"))
+        elif cmd == "ch":
+            lines.append("  options:     list | <idx> | +N | -N")
+            if not self._comp_chapters and self.mpv.ensure():
+                self._sync_queue()
+            if self._comp_chapters:
+                for i, t in self._comp_chapters[:10]:
+                    lines.append(f"  {i:>2}  {short(t, 66)}")
+                if len(self._comp_chapters) > 10:
+                    lines.append(dim(f"  … +{len(self._comp_chapters) - 10} more (run 'ch list')"))
+        elif cmd == "add" and self.results:
+            for i, r in enumerate(self.results, 1):
+                lines.append(f"  {i}. {short(r['title'], 66)}")
+        elif cmd == "opt" and self.options:
+            for i, (q_txt, why) in enumerate(self.options, 1):
+                lines.append(f"  {i}. {short(q_txt, 50)}" + (dim(f" — {short(why, 30)}") if why else ""))
+        elif cmd == "model":
+            if self.available_models:
+                for i, (mid, label) in enumerate(self.available_models[:12], 1):
+                    lines.append(f"  {i:>2}. {mid}" + (dim(f" ({label})") if label and label != mid else ""))
+            else:
+                lines.append(dim("  options:     list | <N> | <model-id> (run 'models' to fetch list)"))
+        elif subopts:
+            lines.append("  options:     " + " | ".join(subopts))
+
+        emit("\n".join(lines))
+        return True
+
+    def on_ctrl_c(self) -> None:
+        agy_jobs = [j for j in self.jobs if j.kind in ("chat", "card", "shortlist")]
+        if agy_jobs:
+            for j in agy_jobs:
+                j.kill()
+                self.jobs.remove(j)
+            emit(yellow("✗ DJ request cancelled"))
+        else:
+            emit(dim("(Ctrl-D or 'quit' to exit)"))
+
+    # ── mpv events → transitions ──────────────────────────────────────────────
+    def process_events(self) -> None:
+        while self.mpv.events:
+            msg = self.mpv.events.popleft()
+            ev = msg.get("event")
+            if ev == "shutdown":
+                self.mpv.close()
+                self.init_seen.clear()
+                self.last_vals.clear()
+                self.pending.clear()
+                self.deadline = None
+                if not self.loading:
+                    self.last_key = None
+                    self._reset_queue_state()
+                    pending_cont = (
+                        not self.user_stopped
+                        and self.cfg.get("auto_continue", True)
+                        and (any(j.kind in ("shortlist", "queue_opt") for j in self.jobs) or self.options)
+                    )
+                    if not pending_cont:
+                        self.reset_continuation()
+                        emit(dim("■ playback stopped"))
+                    elif self.options and not any(j.kind in ("shortlist", "queue_opt") for j in self.jobs):
+                        emit(dim("■ queue ended — starting up-next option"))
+                        self.start_play(self.options[self.opt_choice][0], chapters=self.opt_chapters)
+                    else:
+                        emit(dim("■ queue ended — finishing up-next lookup"))
+            elif ev == "seek":
+                self._arm_vtrack_timer()
+                continue
+            elif ev == "property-change":
+                name, val = msg.get("name"), msg.get("data")
+                if name not in self.init_seen:  # initial snapshot after observe_property
+                    self.init_seen.add(name)
+                    self.last_vals[name] = val
+                    continue
+                if val == self.last_vals.get(name):
+                    continue
+                self.last_vals[name] = val
+                if val is None:
+                    continue
+                if name in ("pause", "speed"):
+                    self._arm_vtrack_timer()
+                    continue
+                if name == "playlist-pos":
+                    self.pending.add("track")
+                elif name == "media-title" and not is_urlish(val):
+                    self.pending.add("title")
+                elif name == "chapter":
+                    self.pending.add("chapter")
+                elif name == "eof-reached" and val is True:
+                    pass
+                else:
+                    continue
+                # rolling debounce coalesces rapid skips into one wakeup
+                self.deadline = time.monotonic() + float(self.cfg["debounce"])
+        if self.mpv.sock is not None:
+            self._after_mpv_events()
+
+    def fire_transition(self) -> None:
+        if not self.pending:
+            return
+        props = self.mpv.props()
+        if is_urlish(props.get("media-title")):
+            return  # still resolving; the media-title change will re-arm us
+        self.pending.clear()
+        self.announce(props=props)
+
+    def announce(self, props: dict[str, Any] | None = None, force: bool = False) -> None:
+        props = props or self.mpv.props()
+        if props.get("media-title") is None and props.get("path") is None:
+            return
+        key = (props.get("path"), props.get("playlist-pos"), props.get("chapter"))
+        if key == self.last_key and not force:
+            return
+        new_track = self.last_key is None or key[:2] != self.last_key[:2]
+        self.last_key = key
+        self.user_stopped = False
+        if props.get("path"):
+            vid = video_id(props["path"])
+            if vid:
+                self.played_vids.add(vid)
+            if not is_urlish(props.get("media-title")):
+                self._remember_meta(props["path"], title=str(props["media-title"]),
+                                    duration=fmt_time(props.get("duration")) if props.get("duration") else None)
+        vq, p = self._sync_queue()
+        cur = next((x for x in vq if x["current"]), None)
+        if cur:
+            self.active_vitem = cur["key"]
+        self._arm_vtrack_timer(p)
+        emit(self.status_line(props))
+        if new_track and self.opt_queued_idx is not None and props.get("playlist-pos") == self.opt_queued_idx:
+            self.reset_continuation()  # we just rolled into the continuation item
+        if self.cfg["session"]:
+            self.request_card(props)
+        if self._continue_mode():
+            self.check_continuation(props, vq=vq)
+
+    def status_line(self, p: dict[str, Any]) -> str:
+        parts = [cyan("♪ ") + bold(short(p.get("media-title") or p.get("path"), 70))]
+        ch, chs, ch_title, _, _ = self._active_chapters(p)
+        if isinstance(ch, int) and isinstance(chs, int) and chs > 0:
+            parts.append(magenta(f"ch {ch + 1}/{chs}") + " " + short(ch_title or "", 40))
+        parts.append(f"{fmt_time(p.get('time-pos'))}/{fmt_time(p.get('duration'))}")
+        pos, cnt = p.get("playlist-pos"), p.get("playlist-count")
+        if isinstance(pos, int) and isinstance(cnt, int) and cnt > 1:
+            parts.append(f"{pos + 1}/{cnt}")
+        vol = p.get("volume")
+        parts.append(f"vol {round(vol)}" if isinstance(vol, (int, float)) else "vol ?")
+        flags = []
+        if p.get("pause"):
+            flags.append(yellow("⏸ paused"))
+        if p.get("mute"):
+            flags.append(yellow("muted"))
+        if isinstance(p.get("speed"), (int, float)) and abs(p["speed"] - 1.0) > 1e-3:
+            flags.append(f"×{p['speed']:g}")
+        lf, lp = p.get("loop-file"), p.get("loop-playlist")
+        if lf not in (None, False, "no"):
+            flags.append(yellow("↻ file" if lf in (True, "inf") else f"↻ file×{lf}"))
+        elif lp not in (None, False, "no"):
+            flags.append(yellow("↻ all" if lp in (True, "inf") else f"↻ all×{lp}"))
+        return dim(" · ").join(parts + flags)
+
+    def show_status(self) -> None:
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        emit(self.status_line(self.mpv.props()))
+
+    # ── command dispatch ──────────────────────────────────────────────────────
+    def handle_line(self, line: str) -> None:
+        line = line.strip()
+        if not line:
+            self.show_status()
+            return
+        if line == "?":
+            self.show_context_help("")
+            return
+        if line.endswith(" ?") and not line.startswith("?"):
+            if self.show_context_help(line[:-2].strip()):
+                return
+        if " " not in line and line.endswith("?") and not line.startswith("?"):
+            cand = line[:-1].lower()
+            if (cand in CMD_SPEC or cand in CMD_ALIASES) and self.show_context_help(cand):
+                return
+        if line.startswith("?"):
+            self.ask(line[1:].strip())
+            return
+        if not self.dispatch(line):
+            if not any(ch.isalnum() for ch in line):
+                emit(dim("ignored (prefix with '?' to send punctuation to the DJ)"))
+                return
+            self.ask(line)
+
+    def dispatch(self, line: str, from_dj: bool = False) -> bool:
+        """Execute a player command. Returns False if the line isn't a command."""
+        head, _, rest = line.partition(" ")
+        cmd, arg = head.lower(), rest.strip()
+        mpv = self.mpv
+
+        def need() -> bool:
+            if mpv.ensure():
+                return True
+            emit(dim("nothing playing"))
+            return False
+
+        def ctl(*a: Any, status: bool = True) -> None:
+            if need() and mpv.cmd(*a) and status:
+                time.sleep(0.12)
+                self.show_status()
+
+        if cmd.isdigit() and not arg and not from_dj:
+            i = int(cmd) - 1
+            if self.pick_mode == "models" and self.available_models and 0 <= i < len(self.available_models):
+                self.set_model(cmd)
+                return True
+            if self.pick_mode == "options" and self.options and 0 <= i < len(self.options):
+                self.choose_option(i)
+                return True
+            if self.pick_mode == "playlists" and self.saved_playlists and 0 <= i < len(self.saved_playlists):
+                self.load_playlist(cmd)
+                return True
+            if self.pick_mode == "queue":
+                self.jump_queue(int(cmd))
+                return True
+            if self.results and 0 <= i < len(self.results):
+                self.start_play(self.results[i]["url"], label=self.results[i]["title"])
+                return True
+        if cmd in ("s", "status"):
+            self.show_status()
+        elif cmd in ("help", "h"):
+            emit(HELP)
+        elif cmd in ("quit", "exit", "quit!", "exit!") and not from_dj:
+            if cmd.endswith("!"):
+                self.stopped_by_user = True
+                self.stop_playback()
+            self.quitting = True
+        elif cmd == "play" and arg:
+            if not from_dj and self._is_natural_query(arg):
+                return False
+            self.start_play(arg, allow_dj_fallback=not from_dj)
+        elif cmd == "album" and arg:
+            if not from_dj and self._is_natural_query(arg):
+                return False
+            self.start_play(arg, chapters=True, allow_dj_fallback=not from_dj)
+        elif cmd == "radio":
+            self.handle_radio(arg, from_dj=from_dj)
+        elif cmd == "add" and arg:
+            if not from_dj and self._is_natural_query(arg):
+                return False
+            self.add_to_queue(arg)
+        elif cmd == "search" and arg:
+            self.search(arg)
+        elif cmd in ("t", "toggle", "p") and not arg:
+            ctl("cycle", "pause")
+        elif cmd == "pause" and not arg:
+            ctl("set_property", "pause", True)
+        elif cmd == "resume" and not arg:
+            ctl("set_property", "pause", False)
+        elif cmd in ("n", "next") and not arg:
+            self.step_queue(+1)
+        elif cmd in ("b", "prev") and not arg:
+            self.step_queue(-1)
+        elif cmd == "stop" and not arg:
+            self.stop_playback()
+        elif re.fullmatch(r"(=+|\++|-+)", line):
+            delta = 5 * len(line)
+            self.set_volume(f"{'-' if line[0] == '-' else '+'}{delta}")
+        elif cmd in ("=", "+", "-") and re.fullmatch(r"\d+(?:\.\d+)?", arg):
+            self.set_volume(("-" if cmd == "-" else "+") + arg)
+        elif re.fullmatch(r"([=+-])\d+(?:\.\d+)?", line):
+            self.set_volume(("-" if line[0] == "-" else "+") + line[1:])
+        elif cmd in ("v", "vol", "volume") and not arg:
+            if need():
+                p = mpv.props(("volume", "mute"))
+                vol = round(p["volume"]) if isinstance(p.get("volume"), (int, float)) else "?"
+                m = " (muted)" if p.get("mute") else ""
+                emit(dim(f"vol: {vol}{m} (use =/- for ±5 per char, e.g. === or ---, or 'v <0-130|+N|-N>')"))
+        elif cmd in ("v", "vol", "volume") and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", arg):
+            self.set_volume(arg)
+        elif cmd in (".", ">", ",", "<") and not arg:
+            ctl("seek", 15 if cmd in (".", ">") else -15, "relative")
+        elif cmd in (".", ">", ",", "<") and re.fullmatch(r"\d+(?:\.\d+)?", arg):
+            ctl("seek", float(arg) * (1 if cmd in (".", ">") else -1), "relative")
+        elif re.fullmatch(r"([.>,<])\d+(?:\.\d+)?", line):
+            ctl("seek", float(line[1:]) * (1 if line[0] in (".", ">") else -1), "relative")
+        elif cmd == "seek" and not arg:
+            emit(dim("usage: seek <+N|-N|mm:ss> (or '.' / ',' for ±15s, '. 30' / ', 30')"))
+        elif cmd == "seek" and re.fullmatch(r"[+-]?\d+(?:\.\d+)?|\d+(?::\d{1,2}){1,2}(?:\.\d+)?", arg):
+            secs, mode = parse_seek(arg)
+            ctl("seek", secs, mode)
+        elif cmd in ("]", "[") and not arg:
+            self.chapter("+1" if cmd == "]" else "-1")
+        elif cmd in ("]", "[") and arg.isdigit():
+            self.chapter(("+" if cmd == "]" else "-") + arg)
+        elif re.fullmatch(r"[\[\]]\d+", line):
+            self.chapter(("+" if line[0] == "]" else "-") + line[1:])
+        elif cmd in ("ch", "chapter") and not arg:
+            emit(dim("usage: ch list | ch <idx|+N|-N> (or ']' / '[')"))
+        elif cmd in ("ch", "chapter") and (arg == "list" or re.fullmatch(r"[+-]?\d+", arg)):
+            self.chapter(arg)
+        elif cmd in ("q", "ls", "queue", "playlist") and not arg:
+            self.show_queue()
+        elif cmd == "jump" and not arg:
+            emit(dim("usage: jump <queue idx> (see 'q')"))
+        elif cmd == "jump" and arg.isdigit():
+            self.jump_queue(int(arg))
+        elif cmd == "rm" and not arg:
+            emit(dim("usage: rm <queue idx> (see 'q')"))
+        elif cmd == "rm" and arg.isdigit():
+            self.remove_queue(int(arg))
+        elif cmd == "shuffle" and not arg:
+            self.shuffle_queue()
+        elif (cmd == "unshuffle" and not arg) or (cmd == "shuffle" and arg == "off"):
+            self.unshuffle_queue()
+        elif cmd in ("pl", "playlists") or (cmd == "playlist" and arg):
+            self.handle_playlist(arg)
+        elif cmd == "save":
+            if arg:
+                self.save_playlist(arg)
+            else:
+                emit(dim("usage: save <playlist name> (or 'pl save <name>')"))
+        elif cmd == "load":
+            if arg:
+                self.load_playlist(arg)
+            else:
+                emit(dim("usage: load <playlist name|N> (or 'pl' to list)"))
+        elif cmd in ("m", "mute") and not arg:
+            ctl("cycle", "mute")
+        elif cmd == "speed" and not arg:
+            if need():
+                sp = mpv.get("speed")
+                emit(dim(f"speed: {sp:g}x (use 'speed <0.25-4.0>')" if isinstance(sp, (int, float)) else "usage: speed <0.25-4.0>"))
+        elif cmd == "speed" and re.fullmatch(r"\d+(?:\.\d+)?", arg):
+            ctl("set_property", "speed", max(0.25, min(4.0, float(arg))))
+        elif cmd == "loop" and not arg:
+            if need():
+                p = mpv.props(("loop-file", "loop-playlist"))
+                lf, lp = p.get("loop-file"), p.get("loop-playlist")
+                cur = "file" if lf not in (None, False, "no") else ("all" if lp not in (None, False, "no") else "off")
+                emit(dim(f"loop: {cur} (use 'loop file|all|off')"))
+        elif cmd == "loop" and arg in ("file", "all", "off"):
+            if need():
+                mpv.cmd("set_property", "loop-file", "inf" if arg == "file" else "no")
+                mpv.cmd("set_property", "loop-playlist", "inf" if arg == "all" else "no")
+                emit(dim(f"loop: {arg}"))
+        elif cmd in ("play", "album", "add", "search") and not arg:
+            emit(dim(f"usage: {cmd} <query>"))
+        elif cmd == "opt" and not arg:
+            if self.options:
+                self.show_options()
+            else:
+                emit(dim("no continuation options right now"))
+        elif cmd == "info" or cmd == "info!":
+            if need():
+                self.request_card(mpv.props(), force=True, refresh=cmd.endswith("!"))
+        elif cmd == "session" and not arg:
+            emit(dim(f"session mode {'on' if self.cfg['session'] else 'off'} (use 'session on|off')"))
+        elif cmd == "session" and arg in ("on", "off"):
+            self.cfg["session"] = arg == "on"
+            emit(dim(f"session mode {arg}"))
+            if arg == "on" and mpv.ensure():
+                props = mpv.props()
+                self.request_card(props)
+                if self._continue_mode():
+                    vq, _ = self._sync_queue()
+                    self.check_continuation(props, vq=vq)
+        elif cmd == "continue" and not arg:
+            mode = self._continue_mode()
+            label = "yt (YouTube Mix, 0 tokens)" if mode == "yt" else ("dj (agy shortlist)" if mode == "dj" else "off")
+            emit(dim(f"auto-continue: {label} (use 'continue yt|dj|off')"))
+        elif cmd == "continue" and arg in ("on", "off", "yt", "dj"):
+            self.cfg["auto_continue"] = False if arg == "off" else ("dj" if arg == "dj" else "yt")
+            emit(dim(f"auto-continue → {self._continue_mode() or 'off'}"))
+            if self._continue_mode() and mpv.ensure():
+                self.opt_for = None
+                vq, _ = self._sync_queue()
+                self.check_continuation(mpv.props(), vq=vq)
+        elif cmd == "web" and not arg:
+            emit(dim(f"web verification {'on' if self.cfg['web'] else 'off'} (use 'web on|off')"))
+        elif cmd == "web" and arg in ("on", "off"):
+            self.cfg["web"] = arg == "on"
+            emit(dim(f"web verification {arg}"))
+        elif cmd == "autoclean" and not arg:
+            emit(dim(f"auto-clean {'on' if self.cfg.get('auto_clean') else 'off'} (use 'autoclean on|off')"))
+        elif cmd == "autoclean" and arg in ("on", "off"):
+            self.cfg["auto_clean"] = arg == "on"
+            emit(dim(f"auto-clean {arg}"))
+        elif cmd == "models" and not arg and not from_dj:
+            self.list_models()
+        elif cmd == "model" and not arg and not from_dj:
+            self.list_models()
+        elif cmd == "model" and arg and not from_dj:
+            if arg.lower() in ("list", "ls"):
+                self.list_models()
+            else:
+                self.set_model(arg)
+        elif cmd == "tokens":
+            emit(dim(f"{self.tok_calls} DJ calls · {self.tok_total:,} tokens this session"))
+        elif cmd in ("log", "logs"):
+            self.show_log("list" if cmd == "logs" and not arg else arg)
+        elif cmd == "opt" and arg.isdigit():
+            self.choose_option(int(arg) - 1)
+        elif cmd == "option" and arg and from_dj:
+            q, _, why = arg.partition(" -- ")
+            self.options.append((q.strip(), why.strip()))
+        else:
+            return False
+        return True
+
+    # ── playback helpers ─────────────────────────────────────────────────────
+    def ytm_ctl(self) -> str:
+        path = os.path.expanduser(self.cfg["ytm_ctl"])
+        if not os.path.isfile(path):
+            raise RuntimeError(f"ytm-ctl not found at {path} (set 'ytm_ctl' in {CONFIG_PATH})")
+        return path
+
+    @staticmethod
+    def _meta_key(url: str) -> str:
+        return video_id(url) or url.strip()
+
+    def _remember_meta(self, url: str, *, title: str | None = None,
+                       duration: str | None = None, author: str | None = None) -> None:
+        if not url:
+            return
+        k = self._meta_key(url)
+        rec = self.url_meta.setdefault(k, {})
+        if title and not is_urlish(title):
+            rec["title"] = title
+        if duration and duration not in ("--:--", "NA"):
+            rec["duration"] = duration
+        if author:
+            rec["author"] = author
+        self.url_ts[k] = time.time()
+
+    def _remember_results(self, results: list[dict[str, Any]]) -> None:
+        for r in results:
+            if isinstance(r, dict) and r.get("url"):
+                self._remember_meta(r["url"], title=r.get("title"), duration=r.get("duration"))
+
+    @staticmethod
+    def _is_natural_query(arg: str) -> bool:
+        """Detect conversational requests like 'play me an old ...' that belong to the DJ."""
+        s = arg.strip()
+        if not s or s.startswith(("http://", "https://", '"', "'")):
+            return False
+        low = s.lower()
+        first = low.split(None, 1)[0]
+        if first in ("me", "us", "some", "something", "anything", "someone", "music", "songs", "tracks"):
+            return True
+        if "?" in low:
+            return True
+        if re.search(r"\b(something like|similar to|the one with|that one|for me|loop it|and loop|shuffle it|and shuffle|please|recommend|suggest)\b", low):
+            return True
+        return bool(re.search(r"^(an?|the)\s+(old|new|good|best|chill|dark|ambient|random)\b", low))
+
+    def start_play(self, target: str, chapters: bool = False, label: str | None = None,
+                   allow_dj_fallback: bool = False, extra_urls: list[str] | None = None) -> None:
+        for j in [j for j in self.jobs if j.kind == "play"]:
+            j.kill()
+            self.jobs.remove(j)
+        self.after_play.clear()
+        self.after_play_fn = None
+        route = "youtube url" if target.startswith(("http://", "https://")) else (
+            "youtube album search" if chapters else "youtube search")
+        emit(dim(f"… {route} → {short(label or target, 70)}"))
+        self.loading = True
+        self.user_stopped = False
+        self.pick_mode = None
+        self._reset_queue_state()
+        self._clear_active_queue()
+        self.reset_continuation()
+
+        def launch_urls(urls: list[str]) -> None:
+            argv = [sys.executable, self.ytm_ctl(), "play"] + (["-c"] if chapters else []) + [urls[0]]
+
+            def done(rc: int, out: str) -> None:
+                self.loading = False
+                if rc != 0:
+                    self.after_play.clear()
+                    self.after_play_fn = None
+                    emit(red(out.strip().splitlines()[-1] if out.strip() else f"play failed ({rc})"))
+                    return
+                self.init_seen.clear()
+                self.last_vals.clear()
+                self.last_key = None
+                if self.mpv.connect():
+                    for extra in urls[1:]:
+                        self.mpv.cmd("loadfile", extra, "append")
+                    post_fn = self.after_play_fn
+                    self.after_play_fn = None
+                    if post_fn is not None:
+                        post_fn()
+                    pending_cmds = list(self.after_play)
+                    self.after_play.clear()
+                    for post_cmd in pending_cmds:
+                        self.dispatch(post_cmd, from_dj=True)
+                    props = self.mpv.props()
+                    if is_urlish(props.get("media-title")):
+                        self.pending.add("title")  # announce when the real title arrives
+                    else:
+                        self.announce(props=props, force=True)
+                    if len(urls) > 1:
+                        self._bg_probe_queue()
+                    self._save_active_queue()
+
+            self.jobs.append(Job("play", argv, done))
+
+        if target.startswith(("http://", "https://", "file://", "/")) or os.path.exists(target):
+            launch_urls([target] + (extra_urls or []))
+            return
+
+        count = "1" if chapters else "5"
+        s_argv = [sys.executable, self.ytm_ctl(), "search", "-n", count] + (["-c"] if chapters else []) + [target]
+
+        def search_done(rc: int, out: str) -> None:
+            res = self._parse_json(out)
+            if rc != 0 or not res:
+                self.loading = False
+                self.after_play.clear()
+                if allow_dj_fallback and len(target.split()) >= 4:
+                    emit(dim(f"… no YouTube match → routing to dj ({self.cfg['model']})"))
+                    self.ask(f"{'album' if chapters else 'play'} {target}")
+                    return
+                emit(red(out.strip().splitlines()[-1] if out.strip() else f"no results for {target}"))
+                return
+            self._remember_results(res)
+            launch_urls([r["url"] for r in res if r.get("url")])
+
+        self.jobs.append(Job("play", s_argv, search_done))
+
+    def add_to_queue(self, target: str) -> None:
+        if target.isdigit() and self.results and 0 < int(target) <= len(self.results):
+            r = self.results[int(target) - 1]
+            if self.mpv.ensure() and self.mpv.cmd("loadfile", r["url"], "append"):
+                emit(green("+ queued ") + short(r["title"], 70))
+                self._bg_probe_queue()
+            return
+        if target.startswith(("http://", "https://")):
+            if self.mpv.ensure() and self.mpv.cmd("loadfile", target, "append"):
+                emit(green("+ queued ") + target)
+                self._bg_probe_queue()
+            return
+        emit(dim(f"… youtube add search → {short(target, 60)}"))
+
+        def done(rc: int, out: str) -> None:
+            res = self._parse_json(out)
+            if rc != 0 or not res:
+                emit(red(f"no result for {target}"))
+                return
+            self._remember_results(res)
+            if not self.mpv.ensure():
+                self.start_play(res[0]["url"], label=res[0]["title"])
+                return
+            if self.mpv.cmd("loadfile", res[0]["url"], "append"):
+                emit(green("+ queued ") + short(res[0]["title"], 70) + dim(f" ({res[0].get('duration')})"))
+                self._bg_probe_queue()
+
+        self.jobs.append(Job("search", [sys.executable, self.ytm_ctl(), "search", "-n", "1", target], done))
+
+    def search(self, query: str) -> None:
+        emit(dim(f"… youtube search → {short(query, 60)}"))
+
+        def done(rc: int, out: str) -> None:
+            res = self._parse_json(out)
+            if rc != 0 or not res:
+                emit(red(f"no results for {query}"))
+                return
+            self.results = res
+            self.pick_mode = "search"
+            self._remember_results(res)
+            lines = [f"  {bold(str(i))}. {short(r['title'], 72)} {dim(r.get('duration') or '')}" for i, r in enumerate(res, 1)]
+            emit("\n".join(lines) + "\n" + dim("  type a number to play it, or 'add N' to queue it"))
+
+        self.jobs.append(Job("search", [sys.executable, self.ytm_ctl(), "search", "-n", "5", query], done))
+
+    @staticmethod
+    def _parse_json(out: str) -> Any:
+        start = min([i for i in (out.find("["), out.find("{")) if i >= 0], default=-1)
+        if start < 0:
+            return None
+        try:
+            return json.loads(out[start:])
+        except ValueError:
+            return None
+
+    def stop_playback(self) -> None:
+        self.user_stopped = True
+        for j in [j for j in self.jobs if j.kind in ("shortlist", "queue_opt")]:
+            j.kill()
+            self.jobs.remove(j)
+        self._reset_queue_state()
+        self._clear_active_queue()
+        self.reset_continuation()
+        if self.mpv.ensure():
+            self.mpv.cmd("quit")
+        else:
+            emit(dim("nothing playing"))
+
+    def set_volume(self, spec: str) -> None:
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        if spec.startswith(("+", "-")):
+            cur = self.mpv.get("volume") or 0
+            new = float(cur) + float(spec)
+        else:
+            new = float(spec)
+        self.mpv.cmd("set_property", "volume", max(0.0, min(130.0, new)))
+        self.show_status()
+
+    def chapter(self, spec: str) -> None:
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        p = self.mpv.props(("chapter-list", "chapter", "chapters", "time-pos", "duration", "path", "playlist"))
+        cur_ch, ch_cnt, _, ch_items, is_virt = self._active_chapters(p)
+        if spec == "list":
+            if not ch_items:
+                emit(dim("no chapters"))
+                return
+            emit("\n".join(
+                (green("▶") if i == cur_ch else " ") + f" {i:>2}  {dim(fmt_time(ch.get('time')))}  {short(ch.get('title'), 70)}"
+                for i, ch in enumerate(ch_items)))
+            return
+        if not ch_items:
+            emit(dim("no chapters"))
+            return
+        if spec.startswith(("+", "-")):
+            if cur_ch is None:
+                emit(dim("no chapters"))
+                return
+            target = max(0, min(len(ch_items) - 1, cur_ch + int(spec)))
+        else:
+            target = max(0, min(len(ch_items) - 1, int(spec)))
+        pl = p.get("playlist") or []
+        cur_it = next((it for it in pl if it.get("current")), None)
+        if cur_it and cur_it.get("id") is not None:
+            key = (int(cur_it["id"]), target)
+            self.nav_target = key
+            self.active_vitem = key
+        if is_virt:
+            self.mpv.cmd("set_property", "time-pos", float(ch_items[target]["time"]))
+            self.mpv.cmd("set_property", "pause", False)
+            self.announce(force=True)
+        else:
+            self.mpv.cmd("set_property", "chapter", target)
+            self.mpv.cmd("set_property", "pause", False)
+
+    def _item_meta(self, item: dict[str, Any]) -> tuple[str, str, str]:
+        fn = str(item.get("filename") or "")
+        raw_title = item.get("title")
+        meta = self.url_meta.get(self._meta_key(fn)) or {}
+        title = raw_title if (isinstance(raw_title, str) and not is_urlish(raw_title)) else (meta.get("title") or fn)
+        return str(title), meta.get("duration", ""), meta.get("author", "")
+
+    @staticmethod
+    def _fetch_oembed(url: str) -> tuple[str, str | None, str | None]:
+        try:
+            api = f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json"
+            with urllib.request.urlopen(api, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            return url, data.get("title"), data.get("author_name")
+        except Exception:
+            return url, None, None
+
+    @staticmethod
+    def _loop_flag(props: dict[str, Any]) -> str | None:
+        lf, lp = props.get("loop-file"), props.get("loop-playlist")
+        if lf not in (None, False, "no"):
+            return "↻ file" if lf in (True, "inf") else f"↻ file×{lf}"
+        if lp not in (None, False, "no"):
+            return "↻ all" if lp in (True, "inf") else f"↻ all×{lp}"
+        return None
+
+    def _probe_url(self, url: str) -> tuple[str, dict[str, Any]]:
+        """Fetch title/duration/chapters/description for a queued YouTube URL via yt-dlp -J."""
+        try:
+            out = subprocess.check_output(
+                [self._ytdlp_bin(), "--no-warnings", "--ignore-errors", "--skip-download", "-J", url],
+                text=True, stderr=subprocess.DEVNULL, timeout=15,
+            )
+            data = json.loads(out)
+            if isinstance(data, dict):
+                return url, data
+        except Exception:
+            pass
+        return url, {}
+
+    def _active_chapters(self, p: dict[str, Any]) -> tuple[int | None, int, str | None, list[dict[str, Any]], bool]:
+        """Return (cur_idx, count, cur_title, items, is_virtual) for native or description chapters."""
+        chl = p.get("chapter-list") or []
+        dur = p.get("duration")
+        if isinstance(chl, list) and len(chl) > 1:
+            cur_ch = p.get("chapter")
+            cur_title = p.get("chapter-metadata/title")
+            if not cur_title and isinstance(cur_ch, int) and 0 <= cur_ch < len(chl):
+                cur_title = chl[cur_ch].get("title")
+            return cur_ch if isinstance(cur_ch, int) else None, len(chl), cur_title, chl, False
+        path = p.get("path")
+        entry = self.url_chapters.get(self._meta_key(str(path))) if path else None
+        items = (entry or {}).get("items") or []
+        if entry and entry.get("virtual") and len(items) > 1:
+            pos = p.get("time-pos")
+            cur_idx = 0
+            if isinstance(pos, (int, float)):
+                for i, ch in enumerate(items):
+                    if pos + 0.5 >= float(ch["time"]):
+                        cur_idx = i
+                    else:
+                        break
+            return cur_idx, len(items), items[cur_idx]["title"], items, True
+        return None, 0, None, [], False
+
+    def _arm_vtrack_timer(self, p: dict[str, Any] | None = None) -> None:
+        """Schedule a zero-CPU wakeup at the end of a virtual-chapter track when needed."""
+        self.vtrack_deadline = None
+        if not self.mpv.ensure():
+            return
+        if p is None or p.get("time-pos") is None or p.get("pause") is None:
+            p = self.mpv.props(("playlist", "playlist-pos", "chapter", "chapters", "chapter-list",
+                                "duration", "time-pos", "path", "pause", "speed", "loop-file"))
+        if p.get("pause"):
+            return
+        cur_ch, ch_cnt, _, items, is_virt = self._active_chapters(p)
+        if not is_virt or cur_ch is None or ch_cnt <= 1:
+            return
+        lf = p.get("loop-file") not in (None, False, "no")
+        if self.queue_order is None and not lf and not self.cfg.get("session"):
+            return
+        pos = p.get("time-pos")
+        if not isinstance(pos, (int, float)):
+            return
+        t_end = float(items[cur_ch + 1]["time"]) if cur_ch + 1 < ch_cnt else p.get("duration")
+        if not isinstance(t_end, (int, float)) or t_end <= pos:
+            return
+        speed = p.get("speed") if isinstance(p.get("speed"), (int, float)) and p.get("speed") > 0 else 1.0
+        self.vtrack_deadline = time.monotonic() + max(0.2, (t_end - float(pos)) / float(speed))
+
+    def _on_vtrack_boundary(self) -> None:
+        if not self.mpv.ensure():
+            return
+        p = self.mpv.props(("playlist", "playlist-pos", "chapter", "chapters", "chapter-list",
+                            "duration", "time-pos", "path", "media-title", "pause", "speed", "loop-file", "loop-playlist"))
+        vq, p = self._sync_queue(p)
+        cur_ch, _, _, items, is_virt = self._active_chapters(p)
+        if not is_virt or cur_ch is None:
+            return
+        lf = p.get("loop-file") not in (None, False, "no")
+        if lf and self.active_vitem and self.active_vitem[1] is not None:
+            same = next((x for x in vq if x["key"] == self.active_vitem), None)
+            if same:
+                self._jump_to_vitem(same)
+                return
+        if self.queue_order is not None:
+            prev_idx = next((i for i, x in enumerate(vq) if x["key"] == self.active_vitem), -1)
+            next_idx = prev_idx + 1
+            lp = p.get("loop-playlist") not in (None, False, "no")
+            if next_idx >= len(vq):
+                if lp:
+                    next_idx = 0
+                else:
+                    return
+            self._jump_to_vitem(vq[next_idx])
+            self.pending.add("chapter")
+            self.deadline = time.monotonic() + float(self.cfg["debounce"])
+            return
+        self.announce(props=p, force=True)
+
+    def _reset_queue_state(self) -> None:
+        self.queue_order = None
+        self.removed_items.clear()
+        self.shuffled = False
+        self.nav_target = None
+        self.pending_chapter = None
+        self.active_vitem = None
+        self.vtrack_deadline = None
+        self._comp_queue = []
+        self._comp_chapters = []
+
+    def _sync_queue(self, p: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Build flattened logical queue (treating native & description chapters as separate items)."""
+        if p is None:
+            p = self.mpv.props(("playlist", "playlist-pos", "chapter", "chapters", "chapter-list",
+                                "duration", "time-pos", "path", "media-title", "loop-file", "loop-playlist"))
+        pl = p.get("playlist") or []
+        cur_pos = p.get("playlist-pos")
+        cur_ch = p.get("chapter")
+        cur_path = p.get("path")
+        chl = p.get("chapter-list") or []
+        dur = p.get("duration")
+        cache_dirty = False
+        if cur_path and isinstance(chl, list) and len(chl) > 1:
+            k = self._meta_key(str(cur_path))
+            ch_entries: list[dict[str, Any]] = []
+            for idx, ch in enumerate(chl):
+                t0 = ch.get("time")
+                t1 = chl[idx + 1].get("time") if idx + 1 < len(chl) else dur
+                ch_dur = fmt_time(t1 - t0) if isinstance(t0, (int, float)) and isinstance(t1, (int, float)) and t1 >= t0 else ""
+                ch_entries.append({"time": float(t0 or 0), "title": str(ch.get("title") or f"Chapter {idx + 1}"), "duration": ch_dur})
+            new_entry = {"virtual": False, "items": ch_entries}
+            if self.url_chapters.get(k) != new_entry:
+                self.url_chapters[k] = new_entry
+                self.probed_urls.add(k)
+                self._remember_meta(str(cur_path), title=p.get("media-title"),
+                                    duration=fmt_time(dur) if isinstance(dur, (int, float)) else None)
+                cache_dirty = True
+        elif cur_path and isinstance(dur, (int, float)) and dur >= 600:
+            k = self._meta_key(str(cur_path))
+            if k not in self.url_chapters and k not in self.probed_urls:
+                self.probed_urls.add(k)
+                meta = self.mpv.get("metadata") or {}
+                desc = meta.get("ytdl_description") if isinstance(meta, dict) else None
+                parsed = parse_desc_tracks(desc, float(dur))
+                if parsed:
+                    self.url_chapters[k] = {"virtual": True, "items": parsed}
+                self._remember_meta(str(cur_path), title=p.get("media-title"),
+                                    duration=fmt_time(dur) if isinstance(dur, (int, float)) else None)
+                cache_dirty = True
+        if cache_dirty:
+            self._save_url_cache()
+
+        virt_cur_ch = self._active_chapters(p)[0] if cur_path else None
+        natural: list[dict[str, Any]] = []
+        for pos, it in enumerate(pl):
+            eid = it.get("id")
+            if eid is None:
+                continue
+            eid = int(eid)
+            fn = str(it.get("filename") or "")
+            entry = self.url_chapters.get(self._meta_key(fn))
+            chaps = (entry or {}).get("items") or []
+            is_virt = bool((entry or {}).get("virtual"))
+            is_cur_item = bool(it.get("current")) or pos == cur_pos
+            active_ch = virt_cur_ch if is_virt else cur_ch
+            if chaps and len(chaps) > 1:
+                album_title = self._item_meta(it)[0]
+                prefix = short(album_title, 32)
+                for ci, ch in enumerate(chaps):
+                    key = (eid, ci)
+                    if key in self.removed_items:
+                        continue
+                    natural.append({
+                        "key": key, "id": eid, "pos": pos, "ch": ci,
+                        "time": float(ch["time"]), "virtual": is_virt,
+                        "title": f"{prefix} · {ch['title']}", "duration": ch["duration"],
+                        "author": "", "current": is_cur_item and active_ch == ci, "filename": fn,
+                    })
+            else:
+                key = (eid, None)
+                if key in self.removed_items:
+                    continue
+                title, item_dur, author = self._item_meta(it)
+                natural.append({
+                    "key": key, "id": eid, "pos": pos, "ch": None,
+                    "time": None, "virtual": False,
+                    "title": title, "duration": item_dur, "author": author,
+                    "current": is_cur_item, "filename": fn,
+                })
+
+        cur_entry = self.url_chapters.get(self._meta_key(str(cur_path))) if cur_path else None
+        self._comp_chapters = [
+            (ci, str(c.get("title") or f"Chapter {ci + 1}"))
+            for ci, c in enumerate((cur_entry or {}).get("items") or [])
+        ]
+        if self.queue_order is None:
+            self._comp_queue = [(i, it["title"]) for i, it in enumerate(natural)]
+            return natural, p
+        by_key = {item["key"]: item for item in natural}
+        ordered = [by_key[k] for k in self.queue_order if k in by_key]
+        in_order = {item["key"] for item in ordered}
+        for item in natural:
+            if item["key"] not in in_order:
+                ordered.append(item)
+        self.queue_order = [item["key"] for item in ordered]
+        self._comp_queue = [(i, it["title"]) for i, it in enumerate(ordered)]
+        return ordered, p
+
+    def _jump_to_vitem(self, item: dict[str, Any]) -> None:
+        cur_pos = self.mpv.get("playlist-pos")
+        self.nav_target = item["key"]
+        self.active_vitem = item["key"]
+        if item["pos"] != cur_pos:
+            if item["ch"] is not None:
+                self.pending_chapter = (item["id"], item["ch"], item["time"] if item.get("virtual") else None)
+            else:
+                self.pending_chapter = None
+            self.mpv.cmd("set_property", "playlist-pos", item["pos"])
+            self.mpv.cmd("set_property", "pause", False)
+        elif item["ch"] is not None:
+            self.pending_chapter = None
+            if item.get("virtual") and item.get("time") is not None:
+                self.mpv.cmd("set_property", "time-pos", float(item["time"]))
+                self.mpv.cmd("set_property", "pause", False)
+                self._arm_vtrack_timer()
+                self.pending.add("chapter")
+                self.deadline = time.monotonic() + 0.15
+            else:
+                self.mpv.cmd("set_property", "chapter", item["ch"])
+                self.mpv.cmd("set_property", "pause", False)
+        else:
+            self.mpv.cmd("set_property", "time-pos", 0)
+            self.mpv.cmd("set_property", "pause", False)
+
+    def _after_mpv_events(self) -> None:
+        if not self.mpv.ensure():
+            return
+        p = self.mpv.props(("playlist", "playlist-pos", "chapter", "chapters", "chapter-list",
+                            "duration", "time-pos", "path", "media-title", "pause", "speed",
+                            "loop-file", "loop-playlist", "eof-reached"))
+        pl = p.get("playlist") or []
+        cur_pos = p.get("playlist-pos")
+        cur_it = pl[cur_pos] if isinstance(cur_pos, int) and 0 <= cur_pos < len(pl) else None
+        cur_eid = int(cur_it["id"]) if cur_it and cur_it.get("id") is not None else None
+
+        if self.pending_chapter and cur_eid == self.pending_chapter[0] and not is_urlish(p.get("media-title")):
+            _, target_ch, seek_time = self.pending_chapter
+            if seek_time is not None:
+                if isinstance(p.get("time-pos"), (int, float)):
+                    self.pending_chapter = None
+                    self.mpv.cmd("set_property", "time-pos", float(seek_time))
+                    self.mpv.cmd("set_property", "pause", False)
+                    self._arm_vtrack_timer()
+                    return
+            else:
+                chs = p.get("chapters") or 0
+                if isinstance(chs, int) and chs > target_ch:
+                    self.pending_chapter = None
+                    self.mpv.cmd("set_property", "chapter", target_ch)
+                    self.mpv.cmd("set_property", "pause", False)
+                    return
+
+        if cur_eid is None:
+            return
+        cur_ch, _, _, _, _ = self._active_chapters(p)
+        cur_key: tuple[int, int | None] = (cur_eid, cur_ch)
+
+        if self.nav_target is not None:
+            if cur_key == self.nav_target:
+                self.nav_target = None
+                self.active_vitem = cur_key
+                self._arm_vtrack_timer(p)
+            return
+
+        eof = bool(p.get("eof-reached"))
+        lf = p.get("loop-file") not in (None, False, "no")
+        if not eof and cur_key == self.active_vitem:
+            return
+
+        vq, p = self._sync_queue(p)
+        if lf and self.active_vitem and self.active_vitem[1] is not None and (eof or cur_key != self.active_vitem):
+            same = next((x for x in vq if x["key"] == self.active_vitem), None)
+            if same:
+                self._jump_to_vitem(same)
+                self.pending.discard("chapter")
+                return
+
+        if self.queue_order is None and not eof:
+            self.active_vitem = cur_key
+            self._arm_vtrack_timer(p)
+            return
+
+        if not vq:
+            return
+        prev_idx = next((i for i, x in enumerate(vq) if x["key"] == self.active_vitem), -1)
+        if prev_idx < 0 and not eof:
+            self.active_vitem = cur_key
+            return
+
+        next_idx = prev_idx + 1
+        lp = p.get("loop-playlist") not in (None, False, "no")
+        if next_idx >= len(vq):
+            if lp:
+                next_idx = 0
+            elif eof:
+                self.mpv.cmd("set_property", "keep-open", "no")
+                self.mpv.cmd("quit")
+                return
+            else:
+                return
+        nxt = vq[next_idx]
+        if not eof and nxt["key"] == cur_key:
+            self.active_vitem = cur_key
+            self._arm_vtrack_timer(p)
+            return
+        self._jump_to_vitem(nxt)
+        self.pending.add("chapter" if nxt["ch"] is not None else "track")
+        self.deadline = time.monotonic() + float(self.cfg["debounce"])
+
+    def _queue_probe_targets(self, vq: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        """Split unprobed queued URLs into full yt-dlp probes (>=10m or unknown) vs quick oEmbed."""
+        deep: list[str] = []
+        quick: list[str] = []
+        seen_k: set[str] = set()
+        for it in vq:
+            fn = it.get("filename")
+            if it.get("ch") is not None or not isinstance(fn, str) or not fn.startswith(("http://", "https://")):
+                continue
+            k = self._meta_key(fn)
+            if k in seen_k:
+                continue
+            seen_k.add(k)
+            dur_s = parse_dur_sec(it.get("duration"))
+            if k not in self.probed_urls and k not in self.probing_urls and k not in self.url_chapters and (dur_s is None or dur_s >= 600):
+                deep.append(fn)
+            elif is_urlish(it.get("title")) and k not in self.probing_urls:
+                quick.append(fn)
+        return deep, quick
+
+    def _apply_probe_data(self, url: str, data: dict[str, Any]) -> int:
+        k = self._meta_key(url)
+        self.probed_urls.add(k)
+        self.url_ts[k] = time.time()
+        dur = data.get("duration")
+        self._remember_meta(url, title=data.get("title"),
+                            duration=fmt_time(dur) if isinstance(dur, (int, float)) else None,
+                            author=data.get("uploader"))
+        chaps = data.get("chapters")
+        if isinstance(chaps, list) and len(chaps) > 1:
+            items = []
+            for idx, ch in enumerate(chaps):
+                t0 = ch.get("start_time") if "start_time" in ch else ch.get("time")
+                t1 = ch.get("end_time") if "end_time" in ch else (chaps[idx + 1].get("start_time") if idx + 1 < len(chaps) else dur)
+                ch_dur = fmt_time(t1 - t0) if isinstance(t0, (int, float)) and isinstance(t1, (int, float)) and t1 >= t0 else ""
+                items.append({"time": float(t0 or 0), "title": str(ch.get("title") or f"Chapter {idx + 1}"), "duration": ch_dur})
+            self.url_chapters[k] = {"virtual": False, "items": items}
+            return len(items)
+        if isinstance(dur, (int, float)) and dur >= 600:
+            parsed = parse_desc_tracks(data.get("description"), float(dur))
+            if parsed:
+                self.url_chapters[k] = {"virtual": True, "items": parsed}
+                return len(parsed)
+        return 0
+
+    def _resolve_queue_async(self, deep: list[str], quick: list[str], on_done: Callable[[], None] | None = None,
+                             *, verbose: bool = True, announce_splits: bool = False) -> None:
+        if not deep and not quick:
+            if on_done:
+                on_done()
+            return
+        keys_in_flight = [self._meta_key(u) for u in deep + quick]
+        self.probing_urls.update(keys_in_flight)
+        if verbose:
+            msg_bits = []
+            if deep:
+                msg_bits.append(f"extracting chapters/tracklists for {len(deep)} item(s)")
+            if quick:
+                msg_bits.append(f"resolving {len(quick)} title(s)")
+            emit(dim("… " + ", ".join(msg_bits)))
+
+        def worker() -> None:
+            deep_res: list[tuple[str, dict[str, Any]]] = []
+            quick_res: list[tuple[str, str | None, str | None]] = []
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                if deep:
+                    deep_res = list(pool.map(self._probe_url, deep[:10]))
+                if quick:
+                    quick_res = list(pool.map(self._fetch_oembed, quick[:20]))
+
+            def apply() -> None:
+                for k in keys_in_flight:
+                    self.probing_urls.discard(k)
+                for url, data in deep_res:
+                    cnt = self._apply_probe_data(url, data)
+                    if announce_splits and cnt > 1:
+                        t = data.get("title") or (self.url_meta.get(self._meta_key(url)) or {}).get("title") or url
+                        emit(dim(f"  ✓ split '{short(t, 45)}' into {cnt} tracks"))
+                for url, title, author in quick_res:
+                    if title or author:
+                        self._remember_meta(url, title=title, author=author)
+                if deep_res or quick_res:
+                    self._save_url_cache()
+                if on_done:
+                    on_done()
+                if self.pending_shuffle and not self.probing_urls:
+                    self.pending_shuffle = False
+                    self.shuffle_queue()
+
+            self.cbq.put(apply)
+            try:
+                os.write(self.wake_w, b"x")
+            except OSError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _bg_probe_queue(self) -> None:
+        if not self.mpv.ensure():
+            return
+        vq, _ = self._sync_queue()
+        deep, quick = self._queue_probe_targets(vq)
+        if deep or quick:
+            self._resolve_queue_async(deep, quick, verbose=False, announce_splits=True)
+
+    def shuffle_queue(self) -> None:
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        vq, _ = self._sync_queue()
+        deep, _ = self._queue_probe_targets(vq)
+        if deep or self.probing_urls:
+            self.pending_shuffle = True
+            if deep:
+                self._resolve_queue_async(deep, [], verbose=True, announce_splits=True)
+            else:
+                emit(dim("… waiting for background tracklist split before shuffling"))
+            return
+        if len(vq) <= 1:
+            emit(dim("need at least 2 tracks/chapters to shuffle"))
+            return
+        cur = next((x for x in vq if x["current"]), None)
+        rest = [x["key"] for x in vq if x is not cur]
+        random.shuffle(rest)
+        self.queue_order = ([cur["key"]] + rest) if cur else rest
+        self.shuffled = True
+        self.mpv.cmd("set_property", "keep-open", "always")
+        self._arm_vtrack_timer()
+        self._save_active_queue()
+        self.show_queue()
+
+    def unshuffle_queue(self) -> None:
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        self.queue_order = None
+        self.shuffled = False
+        if not self.removed_items:
+            self.mpv.cmd("set_property", "keep-open", "no")
+        self._arm_vtrack_timer()
+        self._save_active_queue()
+        self.show_queue()
+
+    def step_queue(self, delta: int) -> None:
+        """Advance or rewind one item/chapter in the flattened logical queue."""
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        vq, p = self._sync_queue()
+        if not vq:
+            emit(dim("queue empty"))
+            return
+        cur_idx = next((i for i, x in enumerate(vq) if x["current"]), 0)
+        target_idx = cur_idx + delta
+        lp = p.get("loop-playlist") not in (None, False, "no")
+        if not (0 <= target_idx < len(vq)):
+            if lp:
+                target_idx %= len(vq)
+            else:
+                emit(dim("at end of queue" if delta > 0 else "at start of queue"))
+                return
+        self._jump_to_vitem(vq[target_idx])
+
+    def jump_queue(self, idx: int) -> None:
+        """Jump directly to a flattened logical queue index (track or chapter)."""
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        vq, _ = self._sync_queue()
+        if not (0 <= idx < len(vq)):
+            emit(dim(f"invalid queue index (0-{max(0, len(vq) - 1)})"))
+            return
+        self._jump_to_vitem(vq[idx])
+
+    def remove_queue(self, idx: int) -> None:
+        """Remove a track or individual chapter from the logical queue."""
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        vq, _ = self._sync_queue()
+        if not (0 <= idx < len(vq)):
+            emit(dim(f"invalid queue index (0-{max(0, len(vq) - 1)})"))
+            return
+        it = vq[idx]
+        if len(vq) <= 1:
+            emit(dim(f"removed [{idx}] {short(it['title'], 60)}"))
+            self.stop_playback()
+            return
+        nxt = vq[idx + 1] if idx + 1 < len(vq) else vq[idx - 1]
+        same_eid = [x for x in vq if x["id"] == it["id"]]
+        if it["ch"] is None or len(same_eid) <= 1:
+            if it.get("current") and nxt["id"] != it["id"]:
+                self._jump_to_vitem(nxt)
+            self.removed_items = {k for k in self.removed_items if k[0] != it["id"]}
+            if self.queue_order is not None:
+                self.queue_order = [k for k in self.queue_order if k[0] != it["id"]]
+            self.mpv.cmd("playlist-remove", it["pos"])
+        else:
+            self.removed_items.add(it["key"])
+            if self.queue_order is not None:
+                self.queue_order = [k for k in self.queue_order if k != it["key"]]
+            self.mpv.cmd("set_property", "keep-open", "always")
+            if it.get("current"):
+                self._jump_to_vitem(nxt)
+        self._arm_vtrack_timer()
+        self._save_active_queue()
+        emit(dim(f"removed [{idx}] {short(it['title'], 60)}"))
+
+    # ── persistence & saved local playlists (0 tokens) ────────────────────────
+    def _load_url_cache(self) -> None:
+        """Restore cached YouTube metadata and chapter tracklists from disk."""
+        try:
+            raw = json.loads(URL_CACHE_PATH.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for k, rec in raw.items():
+            if not isinstance(k, str) or not isinstance(rec, dict):
+                continue
+            meta = rec.get("meta")
+            if isinstance(meta, dict):
+                self.url_meta[k] = {str(mk): str(mv) for mk, mv in meta.items() if isinstance(mv, str)}
+            ch = rec.get("chapters")
+            if isinstance(ch, dict) and isinstance(ch.get("items"), list):
+                self.url_chapters[k] = {"virtual": bool(ch.get("virtual")), "items": ch["items"]}
+            if rec.get("probed"):
+                self.probed_urls.add(k)
+            ts = rec.get("ts")
+            self.url_ts[k] = float(ts) if isinstance(ts, (int, float)) else 0.0
+
+    def _save_url_cache(self) -> None:
+        """Persist cached URL metadata and parsed chapters (bounded to MAX_URL_CACHE)."""
+        keys = set(self.url_meta) | set(self.url_chapters) | set(self.probed_urls)
+        if not keys:
+            return
+        now = time.time()
+        ordered = sorted(keys, key=lambda k: self.url_ts.get(k, now), reverse=True)[:MAX_URL_CACHE]
+        out: dict[str, Any] = {}
+        for k in ordered:
+            rec: dict[str, Any] = {"ts": self.url_ts.get(k, now)}
+            if k in self.url_meta:
+                rec["meta"] = self.url_meta[k]
+            if k in self.url_chapters:
+                rec["chapters"] = self.url_chapters[k]
+            if k in self.probed_urls:
+                rec["probed"] = True
+            out[k] = rec
+        try:
+            URL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            URL_CACHE_PATH.write_text(json.dumps(out))
+        except OSError:
+            pass
+
+    def _queue_signature(self, pl: list[dict[str, Any]]) -> list[list[Any]]:
+        return [[int(it["id"]), self._meta_key(str(it.get("filename") or ""))]
+                for it in pl if it.get("id") is not None]
+
+    def _clear_active_queue(self) -> None:
+        try:
+            ACTIVE_QUEUE_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _save_active_queue(self) -> None:
+        """Persist current logical queue order, removed items, and shuffle state."""
+        if self.mpv.sock is None:
+            return
+        pl = self.mpv.get("playlist")
+        if not isinstance(pl, list) or not pl:
+            self._clear_active_queue()
+            return
+        data = {
+            "sig": self._queue_signature(pl),
+            "shuffled": self.shuffled,
+            "queue_order": [[k[0], k[1]] for k in self.queue_order] if self.queue_order is not None else None,
+            "removed_items": [[k[0], k[1]] for k in sorted(self.removed_items, key=lambda x: (x[0], -1 if x[1] is None else x[1]))],
+        }
+        try:
+            ACTIVE_QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            ACTIVE_QUEUE_PATH.write_text(json.dumps(data))
+        except OSError:
+            pass
+
+    def _restore_active_queue(self) -> None:
+        """Restore logical queue order/shuffle/removals if attached to matching mpv playlist."""
+        try:
+            data = json.loads(ACTIVE_QUEUE_PATH.read_text())
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        p = self.mpv.props(("playlist", "playlist-pos", "chapter", "chapters", "chapter-list",
+                            "duration", "time-pos", "path", "media-title", "loop-file", "loop-playlist"))
+        pl = p.get("playlist") or []
+        if not pl or self._queue_signature(pl) != data.get("sig"):
+            return
+        self.shuffled = bool(data.get("shuffled"))
+        self.removed_items = {
+            (int(r[0]), None if r[1] is None else int(r[1]))
+            for r in (data.get("removed_items") or [])
+            if isinstance(r, list) and len(r) == 2
+        }
+        qo = data.get("queue_order")
+        self.queue_order = (
+            [(int(x[0]), None if x[1] is None else int(x[1]))
+             for x in qo if isinstance(x, list) and len(x) == 2]
+            if isinstance(qo, list) else None
+        )
+        vq, p = self._sync_queue(p)
+        cur = next((x for x in vq if x["current"]), None)
+        if cur:
+            self.active_vitem = cur["key"]
+        if self.queue_order is not None or self.removed_items:
+            self.mpv.cmd("set_property", "keep-open", "always")
+        self._arm_vtrack_timer(p)
+
+    @staticmethod
+    def _playlist_slug(name: str) -> str:
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", name.strip()).strip("._-").lower()
+        return slug or "playlist"
+
+    def _read_playlists(self) -> list[dict[str, Any]]:
+        if not PLAYLISTS_DIR.is_dir():
+            return []
+        entries: list[dict[str, Any]] = []
+        for path in sorted(PLAYLISTS_DIR.glob("*.json")):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("sources"), list):
+                data["_path"] = path
+                entries.append(data)
+        entries.sort(key=lambda d: str(d.get("updated_at") or ""), reverse=True)
+        return entries
+
+    def _resolve_playlist(self, spec: str) -> dict[str, Any] | None:
+        s = spec.strip()
+        items = self._read_playlists()
+        if s.isdigit():
+            pool = self.saved_playlists or items
+            idx = int(s) - 1
+            if 0 <= idx < len(pool):
+                return pool[idx]
+            return None
+        slug = self._playlist_slug(s)
+        low = s.lower()
+        for it in items:
+            if str(it.get("name") or "").lower() == low or it["_path"].stem.lower() == slug:
+                return it
+        return None
+
+    def handle_playlist(self, arg: str) -> None:
+        """Dispatch local 0-token playlist management commands."""
+        s = arg.strip()
+        if not s or s.lower() == "list":
+            self.list_playlists()
+            return
+        parts = s.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if sub in ("save", "s"):
+            if rest:
+                self.save_playlist(rest)
+            else:
+                emit(dim("usage: pl save <name>"))
+        elif sub in ("load", "l", "play"):
+            if rest:
+                self.load_playlist(rest)
+            else:
+                emit(dim("usage: pl load <name|N>"))
+        elif sub in ("add", "a", "append"):
+            if rest:
+                self.add_playlist(rest)
+            else:
+                emit(dim("usage: pl add <name|N>"))
+        elif sub in ("rm", "del", "delete", "remove"):
+            if rest:
+                self.remove_playlist(rest)
+            else:
+                emit(dim("usage: pl rm <name|N>"))
+        elif self._resolve_playlist(s) is not None:
+            self.load_playlist(s)
+        else:
+            emit(dim("usage: pl [list] | pl save <name> | pl load|add|rm <name|N>"))
+
+    def list_playlists(self) -> None:
+        """List locally saved playlists (0 tokens); type a number afterward to load."""
+        items = self._read_playlists()
+        self.saved_playlists = items
+        if not items:
+            emit(dim("no saved playlists yet — use 'pl save <name>' (or 'save <name>')"))
+            return
+        self.pick_mode = "playlists"
+        lines = []
+        for i, it in enumerate(items, 1):
+            cnt = it.get("tracks_count") or len(it.get("sources") or [])
+            sh = cyan(" ⇄") if it.get("shuffled") else ""
+            stamp = str(it.get("updated_at") or "")[:10]
+            num = bold(f"{i:>2}")
+            lines.append(f"  {num}. {it.get('name', it['_path'].stem)}{sh}  {dim(f'({cnt} tracks · {stamp})')}")
+        lines.append(dim("  type a number to load, or 'pl save|load|add|rm <name|N>'"))
+        emit("\n".join(lines))
+
+    def save_playlist(self, name: str) -> None:
+        """Save current queue + cached chapters/split state locally (0 tokens)."""
+        if not self.mpv.ensure():
+            emit(dim("nothing playing — start playback first before saving"))
+            return
+        vq, p = self._sync_queue()
+        pl = p.get("playlist") or []
+        if not pl:
+            emit(dim("queue empty"))
+            return
+        sources: list[dict[str, Any]] = []
+        id_to_src: dict[int, int] = {}
+        for pos, it in enumerate(pl):
+            eid = it.get("id")
+            fn = str(it.get("filename") or "")
+            if eid is None or not fn:
+                continue
+            eid = int(eid)
+            k = self._meta_key(fn)
+            title, dur, author = self._item_meta(it)
+            id_to_src[eid] = len(sources)
+            sources.append({
+                "url": fn,
+                "meta_key": k,
+                "title": title,
+                "duration": dur,
+                "author": author,
+                "chapters": self.url_chapters.get(k),
+                "probed": k in self.probed_urls or k in self.url_chapters,
+            })
+        if not sources:
+            emit(red("nothing saveable in queue"))
+            return
+        removed = [
+            [id_to_src[eid], ch]
+            for eid, ch in sorted(self.removed_items, key=lambda x: (x[0], -1 if x[1] is None else x[1]))
+            if eid in id_to_src
+        ]
+        order = (
+            [[id_to_src[eid], ch] for eid, ch in self.queue_order if eid in id_to_src]
+            if self.queue_order is not None else None
+        )
+        slug = self._playlist_slug(name)
+        payload = {
+            "name": name.strip(),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "shuffled": self.shuffled,
+            "tracks_count": len(vq),
+            "sources": sources,
+            "removed_items": removed,
+            "queue_order": order,
+        }
+        try:
+            PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
+            (PLAYLISTS_DIR / f"{slug}.json").write_text(json.dumps(payload, indent=2))
+            self._save_url_cache()
+        except OSError as exc:
+            emit(red(f"could not save playlist: {exc}"))
+            return
+        self.saved_playlists = self._read_playlists()
+        emit(green(f"+ saved playlist '{payload['name']}' ") + dim(f"({len(vq)} track(s) across {len(sources)} source(s))"))
+
+    def _preload_playlist_sources(self, sources: list[dict[str, Any]]) -> list[str]:
+        urls: list[str] = []
+        for src in sources:
+            if not isinstance(src, dict) or not src.get("url"):
+                continue
+            url = str(src["url"])
+            urls.append(url)
+            k = self._meta_key(url)
+            self._remember_meta(url, title=src.get("title"), duration=src.get("duration"), author=src.get("author"))
+            ch = src.get("chapters")
+            if isinstance(ch, dict) and isinstance(ch.get("items"), list):
+                self.url_chapters[k] = {"virtual": bool(ch.get("virtual")), "items": ch["items"]}
+                self.probed_urls.add(k)
+            elif src.get("probed"):
+                self.probed_urls.add(k)
+        self._save_url_cache()
+        return urls
+
+    def load_playlist(self, spec: str) -> None:
+        """Load a saved local playlist with cached splits and order (0 tokens)."""
+        data = self._resolve_playlist(spec)
+        if not data:
+            emit(red(f"playlist '{spec}' not found (run 'pl' to list)"))
+            return
+        sources = [s for s in (data.get("sources") or []) if isinstance(s, dict) and s.get("url")]
+        urls = self._preload_playlist_sources(sources)
+        if not urls:
+            emit(red(f"playlist '{data.get('name', spec)}' is empty"))
+            return
+        self.pick_mode = None
+
+        def apply_saved() -> None:
+            pl = self.mpv.get("playlist") or []
+            src_to_id = {i: int(pl[i]["id"]) for i in range(min(len(sources), len(pl))) if pl[i].get("id") is not None}
+            self.removed_items = {
+                (src_to_id[int(r[0])], None if r[1] is None else int(r[1]))
+                for r in (data.get("removed_items") or [])
+                if isinstance(r, list) and len(r) == 2 and int(r[0]) in src_to_id
+            }
+            qo = data.get("queue_order")
+            self.queue_order = (
+                [(src_to_id[int(x[0])], None if x[1] is None else int(x[1]))
+                 for x in qo if isinstance(x, list) and len(x) == 2 and int(x[0]) in src_to_id]
+                if isinstance(qo, list) else None
+            )
+            self.shuffled = bool(data.get("shuffled")) and self.queue_order is not None
+            if self.queue_order is not None or self.removed_items:
+                self.mpv.cmd("set_property", "keep-open", "always")
+            vq, p = self._sync_queue()
+            if vq and (self.queue_order is not None or self.removed_items):
+                first = vq[0]
+                if first["pos"] != 0 or first["ch"] not in (None, 0):
+                    self._jump_to_vitem(first)
+            self._arm_vtrack_timer(p)
+            self._save_active_queue()
+
+        self.start_play(urls[0], label=f"playlist '{data.get('name', spec)}'", extra_urls=urls[1:])
+        self.after_play_fn = apply_saved
+
+    def add_playlist(self, spec: str) -> None:
+        """Append all tracks from a saved local playlist to the current queue (0 tokens)."""
+        data = self._resolve_playlist(spec)
+        if not data:
+            emit(red(f"playlist '{spec}' not found (run 'pl' to list)"))
+            return
+        if not self.mpv.ensure():
+            self.load_playlist(spec)
+            return
+        sources = [s for s in (data.get("sources") or []) if isinstance(s, dict) and s.get("url")]
+        urls = self._preload_playlist_sources(sources)
+        if not urls:
+            emit(red(f"playlist '{data.get('name', spec)}' is empty"))
+            return
+        before_len = len(self.mpv.get("playlist") or [])
+        added = 0
+        for u in urls:
+            if self.mpv.cmd("loadfile", u, "append"):
+                added += 1
+        pl = self.mpv.get("playlist") or []
+        tail = pl[before_len:]
+        src_to_id = {i: int(tail[i]["id"]) for i in range(min(len(sources), len(tail))) if tail[i].get("id") is not None}
+        for r in (data.get("removed_items") or []):
+            if isinstance(r, list) and len(r) == 2 and int(r[0]) in src_to_id:
+                self.removed_items.add((src_to_id[int(r[0])], None if r[1] is None else int(r[1])))
+        if self.removed_items:
+            self.mpv.cmd("set_property", "keep-open", "always")
+        self._sync_queue()
+        self._save_active_queue()
+        emit(green(f"+ added playlist '{data.get('name', spec)}' ") + dim(f"({added} source(s), cached metadata ready)"))
+
+    def remove_playlist(self, spec: str) -> None:
+        """Delete a locally saved playlist file."""
+        data = self._resolve_playlist(spec)
+        if not data:
+            emit(red(f"playlist '{spec}' not found"))
+            return
+        try:
+            data["_path"].unlink()
+        except OSError as exc:
+            emit(red(f"could not remove playlist: {exc}"))
+            return
+        self.saved_playlists = self._read_playlists()
+        emit(dim(f"deleted playlist '{data.get('name', spec)}'"))
+
+    def _render_queue(self, vq: list[dict[str, Any]], loop_flag: str | None = None) -> str:
+        lines = []
+        for i, it in enumerate(vq):
+            extra = " ".join(bit for bit in (it["duration"], f"· {it['author']}" if it.get("author") else "") if bit)
+            mark = green("▶") if it.get("current") else " "
+            lines.append(f"{mark} {i:>2}  {short(it['title'], 74)}" + (dim(f"  {extra}") if extra else ""))
+        if not lines:
+            return dim("queue empty")
+        notes: list[str] = []
+        if self.shuffled:
+            notes.append(cyan("⇄ shuffled"))
+        if loop_flag:
+            notes.append(yellow(loop_flag))
+        if notes:
+            lines.append("  " + "  ".join(notes))
+        lines.append(dim("  type a number or 'jump N' to play · 'rm N' to remove"))
+        return "\n".join(lines)
+
+    def show_queue(self) -> None:
+        if not self.mpv.ensure():
+            emit(dim("nothing playing"))
+            return
+        vq, p = self._sync_queue()
+        self.pick_mode = "queue"
+        emit(self._render_queue(vq, self._loop_flag(p)))
+        deep, quick = self._queue_probe_targets(vq)
+        if deep or quick or self.probing_urls:
+            emit(dim("  … splitting long items / resolving titles in background (re-run 'q')"))
+        if deep or quick:
+            self._resolve_queue_async(deep, quick, verbose=False, announce_splits=True)
+
+    # ── DJ (agy -p) ───────────────────────────────────────────────────────────
+    def player_block(self, props: dict[str, Any] | None = None, include_chapters: bool = False) -> str:
+        if not self.mpv.ensure():
+            return "[PLAYER]\nstate: stopped"
+        p = props or self.mpv.props()
+        want = ("playlist", "metadata", "chapter-list") if include_chapters else ("playlist", "metadata")
+        p2 = self.mpv.props(want)
+        lines = ["[PLAYER]", f"state: {'paused' if p.get('pause') else 'playing'}",
+                 f"title: {p.get('media-title')}"]
+        meta = p2.get("metadata") if isinstance(p2.get("metadata"), dict) else {}
+        if meta.get("uploader") or meta.get("date"):
+            lines.append(f"uploader: {meta.get('uploader')} · upload date: {meta.get('date')}")
+        ch, chs, ch_title, chl, _ = self._active_chapters(p)
+        if isinstance(ch, int) and chs > 0:
+            lines.append(f"chapter (0-indexed): {ch}/{chs - 1} (display {ch + 1}/{chs}) '{ch_title}'")
+        lines.append(f"time: {fmt_time(p.get('time-pos'))}/{fmt_time(p.get('duration'))} · vol {p.get('volume')}")
+        if include_chapters and chl:
+            lines.append("chapters: " + " | ".join(
+                f"{i}:{short(c.get('title'), 30)}" for i, c in enumerate(chl[:40])))
+        vq, _ = self._sync_queue()
+        if len(vq) > 1:
+            cur_i = next((i for i, x in enumerate(vq) if x["current"]), 0)
+            start = max(0, cur_i - 2)
+            q = " | ".join(("*" if it["current"] else "") + f"{i}:{short(it['title'], 45)}"
+                           for i, it in enumerate(vq[start:start + 12], start))
+            lines.append(f"queue: {q}")
+        return "\n".join(lines)
+
+    def agy_argv(self, prompt: str) -> list[str]:
+        agent = "ytm-dj" if self.cfg["web"] else "ytm-dj-noweb"
+        return [os.path.expanduser(self.cfg["agy"]), "--agent", agent, "--model", self.cfg["model"],
+                "--disable-slash-commands", "--output-format", "json",
+                "--print-timeout", str(self.cfg["print_timeout"]), "-p", prompt]
+
+    @staticmethod
+    def _model_sort_key(item: tuple[str, str]) -> tuple[int, int, str]:
+        mid = item[0].lower()
+        tiers = (
+            ("gemini-3.8-flash", 0),
+            ("gemini-4-hydrogen", 1),
+            ("gpt-oss", 2),
+            ("gemini-4-neon", 3),
+            ("gemini-pro-orchestrator-neon", 4),
+            ("gemini-pro-orchestrator-argon", 5),
+            ("gemini-pro-orchestrator", 6),
+            ("gemini-4-argon", 7),
+            ("gemini-4-carbon", 8),
+            ("claude-sonnet", 9),
+            ("claude-opus", 10),
+        )
+        tier = next((rank for prefix, rank in tiers if mid.startswith(prefix)), 50)
+        efforts = {"low": 0, "medium": 1, "high": 2, "xhigh": 3}
+        effort = next((val for key, val in efforts.items() if mid.endswith(f"-{key}")), 1)
+        return (tier, effort, mid)
+
+    def _fetch_models(self, on_ready: Callable[[list[tuple[str, str]]], None]) -> None:
+        if self.available_models is not None:
+            on_ready(self.available_models)
+            return
+        for j in [j for j in self.jobs if j.kind == "models"]:
+            j.kill()
+            self.jobs.remove(j)
+        emit(dim("… fetching available agy models"))
+
+        def done(rc: int, out: str) -> None:
+            cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out).replace("\r", "\n")
+            models: list[tuple[str, str]] = []
+            for ln in cleaned.splitlines():
+                m = re.match(r"^\s*([A-Za-z0-9._-]+)(?:\t|\s{2,})(.+?)\s*$", ln)
+                if m and not m.group(1).startswith("Fetching"):
+                    models.append((m.group(1), m.group(2)))
+            if rc != 0 or not models:
+                emit(red(f"failed to list agy models (rc {rc})"))
+                return
+            models.sort(key=self._model_sort_key)
+            self.available_models = models
+            on_ready(models)
+
+        self.jobs.append(Job("models", [os.path.expanduser(self.cfg["agy"]), "models"], done, merge_stderr=True))
+
+    def list_models(self) -> None:
+        def show(models: list[tuple[str, str]]) -> None:
+            cur = self.cfg["model"]
+            self.pick_mode = "models"
+            avg_tok: dict[str, list[int]] = {}
+            for e in self._read_session_history(200) + self.dj_log:
+                m, t = e.get("model"), e.get("tokens")
+                if m and isinstance(t, int) and t > 0:
+                    avg_tok.setdefault(m, []).append(t)
+            lines = [cyan("Available agy models") + dim(f" (lightest → heaviest · current: {cur}):")]
+            for idx, (mid, label) in enumerate(models, 1):
+                mark = green("●") if mid == cur else " "
+                hist = avg_tok.get(mid)
+                extra = dim(f"  avg {sum(hist) // len(hist) / 1000:.1f}k tok") if hist else ""
+                lines.append(f" {mark} {bold(f'{idx:>2}')}. {bold(f'{mid:<32}')} {dim(label)}{extra}")
+            lines.append(dim("  type a number (or 'model <N|id>') to switch"))
+            emit("\n".join(lines))
+
+        self._fetch_models(show)
+
+    def set_model(self, spec: str) -> None:
+        def apply(models: list[tuple[str, str]]) -> None:
+            s = spec.strip()
+            if s.isdigit():
+                idx = int(s) - 1
+                if 0 <= idx < len(models):
+                    mid, lbl = models[idx]
+                    self.cfg["model"] = mid
+                    emit(green("✓ model → ") + f"{mid} " + dim(f"({lbl})"))
+                else:
+                    emit(red(f"no model #{s} (1–{len(models)})"))
+                return
+            q = s.lower()
+            exact = [(mid, lbl) for mid, lbl in models if mid.lower() == q or lbl.lower() == q]
+            if exact:
+                mid, lbl = exact[0]
+                self.cfg["model"] = mid
+                emit(green("✓ model → ") + f"{mid} " + dim(f"({lbl})"))
+                return
+            partial = [(mid, lbl) for mid, lbl in models if q in mid.lower() or q in lbl.lower()]
+            if len(partial) == 1:
+                mid, lbl = partial[0]
+                self.cfg["model"] = mid
+                emit(green("✓ model → ") + f"{mid} " + dim(f"({lbl})"))
+                return
+            emit(red(f"unknown model '{spec}' (current: {self.cfg['model']})"))
+            candidates = partial or models
+            emit(dim("  matches: " if partial else "  run 'models' to pick by number; available: ")
+                 + ", ".join(m[0] for m in candidates[:12])
+                 + (f" … (+{len(candidates) - 12})" if len(candidates) > 12 else ""))
+
+        self._fetch_models(apply)
+
+    def run_agy(self, kind: str, prompt: str, on_text: Callable[[str], None], note: str,
+                _retried_model: bool = False) -> None:
+        for j in [j for j in self.jobs if j.kind == kind]:  # latest request of a kind wins
+            j.kill()
+            self.jobs.remove(j)
+        emit(dim(f"… {note}"))
+
+        def done(rc: int, out: str) -> None:
+            res = self._parse_json(out)
+            if not isinstance(res, dict):
+                err = AGY_ERR.read_text(errors="replace").strip()[-300:] if AGY_ERR.exists() else out[-300:]
+                emit(red(f"DJ call failed (rc {rc}): {err}"))
+                return
+            usage = res.get("usage") or {}
+            tok = int(usage.get("total_tokens") or 0)
+            cid = str(res.get("conversation_id") or "")
+            dur = float(res.get("duration_seconds") or 0)
+            self.tok_total += tok
+            self.tok_calls += 1
+            steps = self._snapshot_transcript(cid)
+            if res.get("status") != "SUCCESS":
+                if self.cfg.get("auto_clean") and cid:
+                    self._clean_cids([cid], quiet=True)
+                err_msg = str(res.get("error") or "")
+                if not _retried_model and "invalid model selection" in err_msg.lower():
+                    old_m = self.cfg["model"]
+
+                    def fallback(models: list[tuple[str, str]]) -> None:
+                        self.cfg["model"] = models[0][0]
+                        emit(yellow(f"model '{old_m}' unavailable — switched to {models[0][0]}"))
+                        self.run_agy(kind, prompt, on_text, note, _retried_model=True)
+
+                    self._fetch_models(fallback)
+                    return
+                emit(red(f"DJ error: {short(err_msg, 300)}"))
+                return
+            raw_resp = str(res.get("response") or "").strip()
+            self._record_dj_call(kind=kind, cid=cid, tokens=tok, duration=dur, prompt=prompt, response=raw_resp, steps=steps)
+            if self.cfg.get("auto_clean") and cid:
+                self._clean_cids([cid], quiet=True)
+            on_text(raw_resp)
+            cid_tag = f" · id {cid[:8]}" if cid else ""
+            emit(dim(f"   · {tok / 1000:.1f}k tok · {dur:.1f}s · session {self.tok_total / 1000:.1f}k{cid_tag}"))
+
+        self.jobs.append(Job(kind, self.agy_argv(prompt), done, cwd=str(APP_DIR), merge_stderr=False))
+
+    @staticmethod
+    def _prompt_summary(prompt: str) -> str:
+        for tag in ("[USER]", "[TASK]"):
+            if tag in prompt:
+                part = prompt.split(tag, 1)[1].strip().splitlines()[0]
+                return short(part, 60)
+        return short(prompt.strip().splitlines()[0] if prompt.strip() else "", 60)
+
+    def _record_dj_call(self, *, kind: str, cid: str, tokens: int, duration: float, prompt: str, response: str,
+                        steps: list[dict[str, Any]] | None = None) -> None:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "kind": kind,
+            "conversation_id": cid,
+            "model": self.cfg["model"],
+            "web": bool(self.cfg["web"]),
+            "tokens": tokens,
+            "duration": round(duration, 2),
+            "summary": self._prompt_summary(prompt),
+            "prompt": prompt,
+            "response": response,
+            "steps": steps or [],
+        }
+        self.dj_log.append(entry)
+        try:
+            SESSIONS_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            disk_entry = {k: v for k, v in entry.items() if k not in ("prompt", "response", "steps")}
+            with SESSIONS_LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(disk_entry) + "\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _transcript_src(cid: str) -> Path | None:
+        if not cid or not re.fullmatch(r"[A-Za-z0-9-]+", cid):
+            return None
+        logs_dir = BRAIN_DIR / cid / ".system_generated" / "logs"
+        for p in (logs_dir / "transcript_full.jsonl", logs_dir / "transcript.jsonl", TRANSCRIPTS_DIR / f"{cid}.jsonl"):
+            if p.is_file():
+                return p
+        return None
+
+    def _snapshot_transcript(self, cid: str) -> list[dict[str, Any]]:
+        """Copy agy's transcript locally before auto-cleaning the agy conversation."""
+        steps = self._read_transcript(cid)
+        src = self._transcript_src(cid)
+        if src is not None and src.parent != TRANSCRIPTS_DIR:
+            try:
+                TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+                (TRANSCRIPTS_DIR / f"{cid}.jsonl").write_text(src.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                files = sorted(TRANSCRIPTS_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old in files[MAX_TRANSCRIPTS:]:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return steps
+
+    def _clean_cids(self, cids: list[str], quiet: bool = False) -> None:
+        clean_ids = [c for c in dict.fromkeys(cids) if c and re.fullmatch(r"[A-Za-z0-9-]+", c)]
+        if not clean_ids:
+            if not quiet:
+                emit(dim("nothing to clean"))
+            return
+        argv = [os.path.expanduser(self.cfg["agy"]), "conversations", "clean", "--yes", *clean_ids]
+
+        def done(rc: int, out: str) -> None:
+            if not quiet:
+                emit(dim(out.strip().splitlines()[-1] if out.strip() else f"clean exited ({rc})"))
+
+        self.jobs.append(Job("clean", argv, done))
+
+    @staticmethod
+    def _read_session_history(limit: int = 20) -> list[dict[str, Any]]:
+        try:
+            lines = SESSIONS_LOG_PATH.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for ln in lines[-limit:]:
+            try:
+                rec = json.loads(ln)
+                if isinstance(rec, dict):
+                    out.append(rec)
+            except ValueError:
+                continue
+        return out
+
+    @classmethod
+    def _read_transcript(cls, cid: str) -> list[dict[str, Any]]:
+        path = cls._transcript_src(cid)
+        if path is None:
+            return []
+        steps: list[dict[str, Any]] = []
+        try:
+            for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.strip():
+                    try:
+                        steps.append(json.loads(ln))
+                    except ValueError:
+                        continue
+            return steps
+        except OSError:
+            return []
+
+    @staticmethod
+    def _strip_request_tags(raw: str) -> str:
+        m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw, re.S)
+        return m.group(1).strip() if m else raw.strip()
+
+    def _resolve_cid_prefix(self, prefix: str) -> str | None:
+        p = prefix.lower()
+        for entry in reversed(self.dj_log):
+            cid = entry.get("conversation_id") or ""
+            if cid.lower().startswith(p):
+                return cid
+        for entry in reversed(self._read_session_history(200)):
+            cid = entry.get("conversation_id") or ""
+            if cid.lower().startswith(p):
+                return cid
+        for d, suf in ((TRANSCRIPTS_DIR, ".jsonl"), (BRAIN_DIR, "")):
+            try:
+                for p_item in d.iterdir():
+                    stem = p_item.stem if suf else p_item.name
+                    if stem.lower().startswith(p) and (p_item.is_file() if suf else p_item.is_dir()):
+                        return stem
+            except OSError:
+                pass
+        return None
+
+    def _format_log_entry(self, entry: dict[str, Any], index: int | None = None) -> str:
+        cid = entry.get("conversation_id") or ""
+        steps = entry.get("steps") or self._read_transcript(cid)
+        model = entry.get("model") or next((s.get("model") for s in steps if s.get("model")), "")
+        tokens = entry.get("tokens")
+        if tokens is None and steps:
+            tokens = sum(int(s.get("input_tokens") or 0) + int(s.get("output_tokens") or 0)
+                         for s in steps if s.get("type") == "PLANNER_RESPONSE")
+        hdr_bits = [f"#{index}" if index is not None else "call", entry.get("kind") or "agy",
+                    model, f"{tokens:,} tok" if isinstance(tokens, int) else ""]
+        if entry.get("duration"):
+            hdr_bits.append(f"{entry['duration']}s")
+        if entry.get("ts"):
+            hdr_bits.append(entry["ts"])
+        if cid:
+            hdr_bits.append(cid)
+        out = [cyan("┌─ " + " · ".join(str(b) for b in hdr_bits if b))]
+        if steps:
+            for st in steps:
+                stype = st.get("type")
+                if stype == "USER_INPUT":
+                    body = self._strip_request_tags(str(st.get("content") or ""))
+                    out.append(dim("│ ") + yellow("[USER_INPUT]"))
+                    for ln in body.splitlines():
+                        out.append(dim("│   ") + ln)
+                elif stype == "PLANNER_RESPONSE":
+                    toks = f"in={st.get('input_tokens', 0)} cache={st.get('cache_read_tokens', 0)} out={st.get('output_tokens', 0)}"
+                    out.append(dim("│ ") + magenta(f"[MODEL {st.get('model', '')}]") + dim(f" ({toks})"))
+                    if st.get("thinking"):
+                        out.append(dim("│   [thinking] ") + dim(str(st["thinking"]).strip()))
+                    for tc in st.get("tool_calls") or []:
+                        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                        arg_str = ", ".join(f"{k}={v}" for k, v in args.items())
+                        out.append(dim("│   ") + green(f"⚙ {tc.get('name')}({arg_str})"))
+                    if st.get("content"):
+                        for ln in str(st["content"]).splitlines():
+                            out.append(dim("│   ") + ln)
+                elif stype == "GENERIC":
+                    out.append(dim("│ ") + green("[TOOL_OUTPUT]"))
+                    for ln in str(st.get("content") or "").splitlines():
+                        out.append(dim("│   ") + ln)
+        else:
+            if entry.get("prompt"):
+                out.append(dim("│ ") + yellow("[PROMPT]"))
+                for ln in str(entry["prompt"]).splitlines():
+                    out.append(dim("│   ") + ln)
+            if entry.get("response"):
+                out.append(dim("│ ") + magenta("[RESPONSE]"))
+                for ln in str(entry["response"]).splitlines():
+                    out.append(dim("│   ") + ln)
+            if not entry.get("prompt") and not entry.get("response"):
+                out.append(dim("│   (transcript not found on disk)"))
+        out.append(cyan("└─"))
+        return "\n".join(out)
+
+    def show_log(self, spec: str = "") -> None:
+        arg = spec.strip()
+        if arg in ("list", "ls"):
+            if not self.dj_log:
+                emit(dim("no DJ calls yet this session (use 'log hist' for past sessions)"))
+                return
+            lines = [cyan("DJ calls this session") + dim(" ('log N' or 'log all' for full transcript):")]
+            for i, e in enumerate(self.dj_log, 1):
+                cid = (e.get("conversation_id") or "")[:8]
+                lines.append(f"  {bold(str(i))}. {e['kind']:<9} {e['tokens']:>5,} tok  {e['duration']:>4.1f}s  {dim(cid)}  {e['summary']}")
+            emit("\n".join(lines))
+            return
+        if arg == "hist":
+            hist = self._read_session_history(20)
+            if not hist:
+                emit(dim("no recorded DJ history yet"))
+                return
+            lines = [cyan("Recent DJ calls") + dim(" ('log <id>' for full transcript):")]
+            for e in hist:
+                cid = (e.get("conversation_id") or "")[:8]
+                lines.append(f"  {dim(e.get('ts', '')[5:16])}  {e.get('kind', ''):<9} {e.get('tokens', 0):>5,} tok  {cyan(cid)}  {e.get('summary', '')}")
+            emit("\n".join(lines))
+            return
+        if arg == "clean":
+            cids = [e.get("conversation_id") or "" for e in self.dj_log + self._read_session_history(200)]
+            existing = [c for c in dict.fromkeys(cids) if c and (BRAIN_DIR / c).exists()]
+            self._clean_cids(existing)
+            return
+        if arg == "all":
+            if not self.dj_log:
+                emit(dim("no DJ calls yet this session"))
+                return
+            emit("\n".join(self._format_log_entry(e, i) for i, e in enumerate(self.dj_log, 1)))
+            return
+        if not arg:
+            if not self.dj_log:
+                emit(dim("no DJ calls yet this session (use 'log hist' for past sessions)"))
+                return
+            emit(self._format_log_entry(self.dj_log[-1], len(self.dj_log)))
+            return
+        if arg.isdigit():
+            idx = int(arg) - 1
+            if not (0 <= idx < len(self.dj_log)):
+                emit(dim(f"no call #{arg} (have {len(self.dj_log)} this session)"))
+                return
+            emit(self._format_log_entry(self.dj_log[idx], idx + 1))
+            return
+        cid = self._resolve_cid_prefix(arg)
+        if cid:
+            matched = next((e for e in reversed(self.dj_log) if e.get("conversation_id") == cid), None)
+            if not matched:
+                matched = next((e for e in reversed(self._read_session_history(200)) if e.get("conversation_id") == cid), None)
+            emit(self._format_log_entry(matched or {"conversation_id": cid}))
+            return
+        emit(dim(f"no conversation matching '{arg}'"))
+
+    def ask(self, text: str) -> None:
+        if not text:
+            return
+        hist = "\n".join(f"user: {short(u, 300)}\ndj: {short(d, 300)}" for u, d in self.history)
+        prompt = self.player_block(include_chapters=True) + (f"\n[HISTORY]\n{hist}" if hist else "") + f"\n[USER]\n{text}"
+
+        def on_text(resp: str) -> None:
+            said, ran = self.render_dj(resp)
+            self.history.append((text, said + (f" [ran: {'; '.join(ran)}]" if ran else "")))
+
+        self.run_agy("chat", prompt, on_text, f"dj ({self.cfg['model']}) ← {short(text, 55)}")
+
+    def render_dj(self, resp: str) -> tuple[str, list[str]]:
+        said, cmds = [], []
+        for ln in resp.splitlines():
+            s = ln.strip()
+            if s.startswith(">>"):
+                cmds.append(s[2:].strip())
+            elif s:
+                said.append(s)
+        if said:
+            emit(magenta("dj ›") + " " + ("\n     ".join(md_inline(s) for s in said)))
+        had_opts = False
+        defer_after_play = False
+        for cmd in cmds:
+            low = cmd.lower()
+            if low.startswith("option "):
+                if not had_opts:
+                    self.options, self.opt_choice, had_opts = [], 0, True
+                self.dispatch(cmd, from_dj=True)
+                continue
+            emit(dim("     ▶ " + cmd))
+            if defer_after_play:
+                self.after_play.append(cmd)
+                continue
+            if not self.dispatch(cmd, from_dj=True):
+                emit(dim("       (ignored: unknown command)"))
+                continue
+            if low.startswith(("play ", "album ")):
+                defer_after_play = True
+        if had_opts:
+            self.opt_for = self.mpv.get("path") if self.mpv.ensure() else None
+            self.show_options()
+        return " ".join(said), cmds
+
+    # ── Session Mode: liner-notes cards ───────────────────────────────────────
+    def card_key(self, p: dict[str, Any]) -> tuple[str, str] | None:
+        url = p.get("path")
+        if not url:
+            return None
+        base = notes_key(url)
+        ch, chs, _, _, _ = self._active_chapters(p)
+        if isinstance(ch, int) and chs > 1:
+            return f"{base}_ch{ch}", f"{url}#chapter={ch}"
+        return f"{base}_card", f"{url}#card"
+
+    def request_card(self, p: dict[str, Any], force: bool = False, refresh: bool = False) -> None:
+        keys = self.card_key(p)
+        if not keys:
+            return
+        key, label = keys
+        cached = None if refresh else notes_read(key)
+        if cached:
+            self.print_card(cached, cached_hit=True)
+            return
+        title = p.get("media-title")
+        ch, chs, ch_title, _, _ = self._active_chapters(p)
+        chaptered = isinstance(ch, int) and chs > 1
+        subject = f"chapter {ch + 1}/{chs} '{ch_title}' of '{title}'" if chaptered else f"'{title}'"
+        meta = self.mpv.get("metadata") or {}
+        desc = clean_description(meta.get("ytdl_description")) if isinstance(meta, dict) else None
+        album_notes = notes_read(notes_key(p["path"]))
+        prompt = self.player_block(p)
+        if desc:
+            prompt += f"\n[META]\n{desc}"
+        if album_notes:
+            prompt += f"\n[NOTES]\n{short(album_notes, 1500)}"
+        album_line = "Album: <one-line album overview>\n" if chaptered and ch == 0 else ""
+        prompt += (
+            f"\n[TASK]\nWrite a liner-notes card for {subject}. Exact plain-text format, no `>>` lines:\n"
+            f"{album_line}Name & Artist: <official title (+alt names)> by <artist>\n"
+            "Release: <original release date, label, album/edition>\n"
+            "Description: <2-3 sentences: sound, instrumentation, mood, role in album>\n"
+            "Fun facts:\n- <Label>: <fact>\n- <Label>: <fact>\n"
+            "Lore:\n- <Label>: <myth, rumor, disputed detail or story>\n- <Label>: <...>"
+        )
+
+        def on_text(resp: str) -> None:
+            resp = "\n".join(l for l in resp.splitlines() if not l.strip().startswith(">>")).strip()
+            if resp:
+                notes_write(key, resp, label)
+                self.print_card(resp)
+
+        self.run_agy("card", prompt, on_text, f"liner notes for {short(ch_title or title, 50)}")
+
+    def print_card(self, text: str, cached_hit: bool = False) -> None:
+        out = [dim("┌─ liner notes" + (" (cached)" if cached_hit else ""))]
+        for ln in text.splitlines():
+            s = ln.rstrip()
+            m = re.match(r"^\s*(Album|Name & Artist|Release|Description|Fun facts|Lore)\s*:\s*(.*)$", s, re.I)
+            if m:
+                out.append(dim("│ ") + yellow(m.group(1) + ":") + " " + md_inline(m.group(2)))
+            elif s.lstrip().startswith(("-", "•", "*")):
+                body = s.lstrip()[1:].strip()
+                bm = re.match(r"^(\*\*)?([^:]{1,40}?)(\*\*)?:\s*(.*)$", body)
+                body = (bold(bm.group(2)) + ": " + md_inline(bm.group(4))) if bm else md_inline(body)
+                out.append(dim("│   • ") + body)
+            elif s:
+                out.append(dim("│ ") + md_inline(s))
+        out.append(dim("└─"))
+        emit("\n".join(out))
+
+    # ── Session Mode: end-of-queue continuation ───────────────────────────────
+    def _continue_mode(self) -> str | None:
+        v = self.cfg.get("auto_continue", "yt")
+        if v in (False, None, "off", "false", "0"):
+            return None
+        return "dj" if str(v).lower() == "dj" else "yt"
+
+    def _ytdlp_bin(self) -> str:
+        cand = os.path.expanduser(str(self.cfg.get("ytdlp") or ""))
+        if cand and os.path.isfile(cand):
+            return cand
+        for p in (shutil.which("yt-dlp"), str(HOME / ".local/bin/yt-dlp"), "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"):
+            if p and os.path.isfile(p):
+                return p
+        return "yt-dlp"
+
+    def reset_continuation(self) -> None:
+        self.options, self.opt_urls, self.opt_choice = [], {}, 0
+        self.opt_for = self.opt_queued_idx = self.opt_queued_choice = None
+
+    def _finale_state(self, p: dict[str, Any], vq: list[dict[str, Any]] | None = None) -> tuple[bool, bool]:
+        if vq:
+            cur_i = next((i for i, x in enumerate(vq) if x["current"]), None)
+            if cur_i is not None:
+                return cur_i >= len(vq) - 2, cur_i >= len(vq) - 1
+        pos, cnt = p.get("playlist-pos"), p.get("playlist-count")
+        if not (isinstance(pos, int) and isinstance(cnt, int)) or pos + 1 < cnt:
+            return False, False
+        ch, chs = p.get("chapter"), p.get("chapters")
+        if isinstance(ch, int) and isinstance(chs, int) and chs > 1:
+            return ch >= chs - 2, ch >= chs - 1
+        return True, True  # unchaptered last item: prepare and queue right away
+
+    def check_continuation(self, p: dict[str, Any], vq: list[dict[str, Any]] | None = None) -> None:
+        if not self._continue_mode():
+            return
+        near, final = self._finale_state(p, vq=vq)
+        if not near:
+            return
+        path = p.get("path")
+        if self.opt_for != path and not any(j.kind == "shortlist" for j in self.jobs):
+            self.opt_for = path
+            self.request_shortlist(p)
+            return
+        if final and self.options and self.opt_queued_idx is None:
+            self.queue_option()
+
+    def request_shortlist(self, p: dict[str, Any]) -> None:
+        chs = p.get("chapters") or 0
+        dur = p.get("duration") or 0
+        cnt = p.get("playlist-count") or 0
+        self.opt_chapters = (isinstance(chs, int) and chs > 1) or (cnt <= 1 and isinstance(dur, (int, float)) and dur > 1200)
+        vid = video_id(p.get("path"))
+        if self._continue_mode() == "yt" and vid:
+            self._request_shortlist_yt(p, vid)
+        else:
+            self._request_shortlist_dj(p)
+
+    def _finish_shortlist(self, source: str) -> None:
+        self.opt_source = source
+        self.show_options()
+        if self.user_stopped:
+            return
+        if self.mpv.ensure():
+            self.check_continuation(self.mpv.props())
+        elif self._continue_mode():
+            url = self.opt_urls.get(self.opt_choice) or self.options[self.opt_choice][0]
+            self.start_play(url, chapters=self.opt_chapters, label=self.options[self.opt_choice][0])
+
+    def _request_shortlist_yt(self, p: dict[str, Any], vid: str) -> None:
+        emit(dim("… fetching YouTube Mix up-next options"))
+        mix_url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}"
+        argv = [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
+                "--playlist-items", "2:14", "--print", "%(title)s\t%(duration_string)s\t%(url)s", mix_url]
+
+        def done(rc: int, out: str) -> None:
+            pl = self.mpv.get("playlist") or [] if self.mpv.ensure() else []
+            seen = set(self.played_vids) | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
+            opts: list[tuple[str, str]] = []
+            urls: dict[int, str] = {}
+            for ln in out.splitlines():
+                parts = ln.split("\t", 2)
+                if len(parts) < 3:
+                    continue
+                title, dur, url = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if not url or "/watch?" not in url:
+                    continue
+                k = self._meta_key(url)
+                if k in seen:
+                    continue
+                seen.add(k)
+                self._remember_meta(url, title=title, duration=dur)
+                urls[len(opts)] = url
+                opts.append((title, f"{dur} · YouTube Mix" if dur and dur != "NA" else "YouTube Mix"))
+                if len(opts) >= 4:
+                    break
+            if not opts:
+                self._request_shortlist_dj(p)
+                return
+            self.options, self.opt_urls, self.opt_choice = opts, urls, 0
+            self._finish_shortlist("yt")
+
+        self.jobs.append(Job("shortlist", argv, done))
+
+    def _request_shortlist_dj(self, p: dict[str, Any]) -> None:
+        if self.opt_chapters:
+            hint = ("Prefer full albums/mixes ('Artist - Album full album'). "
+                    "Option 1 = most natural continuation (artist's next album chronologically, or closest companion). "
+                    "Options 2-4 = distinct alternatives (same artist, peer artist, mood shift).")
+        else:
+            hint = ("The queue is a playlist of tracks; suggest individual tracks matching its vibe/era ('Artist - Track Title'). "
+                    "Option 1 = strongest, most natural next track. "
+                    "Options 2-4 = distinct alternatives (same artist, peer artist from the queue's scene, complementary shift).")
+        prompt = self.player_block(p) + (
+            "\n[TASK]\nPlayback is nearing the end of the queue. Suggest what to play next: exactly 4 lines of\n"
+            ">> option <precise YouTube query> -- <short reason>\n"
+            f"{hint} Do NOT repeat songs already in queue. No other text, no search_web.")
+
+        def on_text(resp: str) -> None:
+            self.options, self.opt_urls, self.opt_choice = [], {}, 0
+            for ln in resp.splitlines():
+                s = ln.strip()
+                if s.startswith(">>") and s[2:].strip().lower().startswith("option "):
+                    q, _, why = s[2:].strip()[7:].partition(" -- ")
+                    self.options.append((q.strip(), why.strip()))
+            if not self.options:
+                emit(dim("(no continuation options returned)"))
+                return
+            self._finish_shortlist("dj")
+
+        self.run_agy("shortlist", prompt, on_text, "preparing up-next options")
+
+    def show_options(self) -> None:
+        self.pick_mode = "options"
+        tag = "YouTube Mix · 0 tokens · " if self.opt_source == "yt" else ""
+        lines = [cyan("Up next options") + dim(f" ({tag}opt N or N to choose; 1 is the default):")]
+        for i, (q, why) in enumerate(self.options, 1):
+            mark = green("●") if i - 1 == self.opt_choice else " "
+            lines.append(f" {mark} {bold(str(i))}. {q}" + (dim(f" — {why}") if why else ""))
+        emit("\n".join(lines))
+
+    def choose_option(self, idx: int) -> None:
+        if not (0 <= idx < len(self.options)):
+            emit(dim("no such option"))
+            return
+        self.user_stopped = False
+        self.opt_choice = idx
+        emit(green(f"✓ option {idx + 1}: ") + self.options[idx][0])
+        for j in [j for j in self.jobs if j.kind == "queue_opt"]:
+            j.kill()
+            self.jobs.remove(j)
+        if self.opt_queued_idx is not None and self.opt_queued_choice != idx:
+            if self.opt_queued_idx >= 0:
+                self.mpv.cmd("playlist-remove", self.opt_queued_idx)
+            self.opt_queued_idx = None
+            self.queue_option()
+        elif not self.mpv.ensure():
+            url = self.opt_urls.get(idx) or self.options[idx][0]
+            self.start_play(url, chapters=self.opt_chapters, label=self.options[idx][0])
+
+    def queue_option(self) -> None:
+        if not self.options or self.user_stopped:
+            return
+        idx = self.opt_choice
+        query = self.options[idx][0]
+        direct_url = self.opt_urls.get(idx)
+        if direct_url:
+            if not self.mpv.ensure():
+                if self._continue_mode() and not self.user_stopped:
+                    self.start_play(direct_url, chapters=self.opt_chapters, label=query)
+                return
+            pl = self.mpv.get("playlist") or []
+            if self.mpv.cmd("loadfile", direct_url, "append"):
+                self.opt_queued_idx = len(pl)
+                self.opt_queued_choice = idx
+                emit(green("+ auto-queued next: ") + short(query, 70))
+            return
+        self.opt_queued_idx = -1  # in flight
+        self.opt_queued_choice = idx
+
+        def done(rc: int, out: str) -> None:
+            if self.opt_queued_choice != idx or self.user_stopped:
+                return
+            res = self._parse_json(out)
+            if rc != 0 or not res:
+                emit(red(f"could not resolve option: {query}"))
+                self.opt_queued_idx = None
+                return
+            self._remember_results(res)
+            if not self.mpv.ensure():
+                if self._continue_mode() and not self.user_stopped:
+                    self.start_play(res[0]["url"], chapters=self.opt_chapters, label=res[0]["title"])
+                else:
+                    self.opt_queued_idx = None
+                return
+            pl = self.mpv.get("playlist") or []
+            seen = set(self.played_vids) | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
+            pick = next((r for r in res if r.get("url") and self._meta_key(r["url"]) not in seen), res[0])
+            if self.mpv.cmd("loadfile", pick["url"], "append"):
+                self.opt_queued_idx = len(pl)
+                emit(green("+ auto-queued next: ") + short(pick["title"], 70))
+
+        argv = [sys.executable, self.ytm_ctl(), "search", "-n", "5"] + (["-c"] if self.opt_chapters else []) + [query]
+        self.jobs.append(Job("queue_opt", argv, done))
+
+    # ── Radio Mode (long playlist from current queue or seed/prompt) ──────────
+    def _radio_mode(self) -> str:
+        return "dj" if str(self.cfg.get("radio", "yt")).lower() == "dj" else "yt"
+
+    def handle_radio(self, arg: str, *, from_dj: bool = False) -> None:
+        s = arg.strip()
+        low = s.lower()
+        if low == "mode":
+            emit(dim(f"radio default: {self._radio_mode()} (use 'radio mode yt|dj')"))
+            return
+        if low in ("mode yt", "mode dj"):
+            self.cfg["radio"] = low.split()[1]
+            emit(dim(f"radio default → {self.cfg['radio']}"))
+            return
+        mode = self._radio_mode()
+        if low == "yt" or low.startswith("yt "):
+            mode, s = "yt", s[2:].strip()
+        elif low == "dj" or low.startswith("dj "):
+            mode, s = "dj", s[2:].strip()
+        elif not from_dj and re.search(r"\b(ai|dj)\b", low):
+            mode = "dj"
+        # Phrases like "radio based on current playlist" seed from active playback
+        if not s or re.fullmatch(r"(?:ai\s+|dj\s+|yt\s+)?(?:based on|from)\s+(?:the\s+)?(?:current|this|my)\s+(?:playlist|queue|track|song|album|music).*?", s, re.I):
+            self.start_radio(mode=mode, query=None)
+            return
+        self.start_radio(mode=mode, query=s)
+
+    def _enqueue_radio_tracks(self, tracks: list[dict[str, str]], *, replace: bool, label: str) -> None:
+        if not tracks:
+            emit(red("radio: no tracks found"))
+            return
+        for t in tracks:
+            self._remember_meta(t["url"], title=t["title"], duration=t.get("duration") or None)
+        preview = "\n".join(
+            f"  {dim(f'{i:>2}.')} {short(t['title'], 70)}" + (dim(f"  {t['duration']}") if t.get("duration") else "")
+            for i, t in enumerate(tracks[:6], 1)
+        )
+        more = f"\n  {dim(f'… +{len(tracks) - 6} more (run q to inspect, shuffle to mix)')}" if len(tracks) > 6 else ""
+        if replace or not self.mpv.ensure():
+            emit(green(f"+ radio ({label}) · {len(tracks)} tracks:\n") + preview + more)
+            self.start_play(tracks[0]["url"], label=tracks[0]["title"], extra_urls=[t["url"] for t in tracks[1:]])
+            return
+        added = 0
+        for t in tracks:
+            if self.mpv.cmd("loadfile", t["url"], "append"):
+                added += 1
+        emit(green(f"+ radio queued {added} tracks ({label}):\n") + preview + more)
+        self._bg_probe_queue()
+        self._save_url_cache()
+        self._save_active_queue()
+
+    def start_radio(self, *, mode: str = "yt", query: str | None = None, target_count: int = 18) -> None:
+        if query is None and not self.mpv.ensure():
+            emit(dim("nothing playing — try 'radio <artist or mood>'"))
+            return
+        if mode == "dj":
+            self._start_radio_dj(query=query, target_count=target_count)
+            return
+        self._start_radio_yt(query=query, target_count=target_count)
+
+    def _fetch_rd_mix(self, vid: str, count: int = 25) -> list[dict[str, str]]:
+        mix_url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}"
+        try:
+            out = subprocess.check_output(
+                [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
+                 "--playlist-items", f"1:{count}", "--print", "%(title)s\t%(duration_string)s\t%(url)s", mix_url],
+                text=True, stderr=subprocess.DEVNULL, timeout=20,
+            )
+        except Exception:
+            return []
+        rows: list[dict[str, str]] = []
+        for ln in out.splitlines():
+            parts = ln.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            title, dur, url = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if url and "/watch?" in url:
+                rows.append({"title": title, "duration": "" if dur in ("", "NA") else dur, "url": url})
+        return rows
+
+    def _start_radio_yt(self, *, query: str | None, target_count: int) -> None:
+        replace = query is not None
+        emit(dim(f"… youtube radio (0 tok) ← {short(query, 55) if query else 'current playlist'}"))
+
+        def build_from_seeds(seeds: list[str], seen: set[str], label: str) -> None:
+            def worker() -> None:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    batches = list(pool.map(lambda v: self._fetch_rd_mix(v, 25), seeds[:3]))
+
+                def apply() -> None:
+                    picked: list[dict[str, str]] = []
+                    # Round-robin across seed mixes for variety when seeded from multiple queue items
+                    max_len = max((len(b) for b in batches), default=0)
+                    for idx in range(max_len):
+                        for b in batches:
+                            if idx >= len(b):
+                                continue
+                            rec = b[idx]
+                            k = self._meta_key(rec["url"])
+                            if k in seen:
+                                continue
+                            seen.add(k)
+                            picked.append(rec)
+                            if len(picked) >= target_count:
+                                break
+                        if len(picked) >= target_count:
+                            break
+                    if not picked and query and len(query.split()) >= 3:
+                        emit(dim(f"… no YouTube mix for '{short(query, 40)}' — switching to AI radio"))
+                        self._start_radio_dj(query=query, target_count=target_count)
+                        return
+                    self._enqueue_radio_tracks(picked, replace=replace, label=label)
+
+                self.cbq.put(apply)
+                try:
+                    os.write(self.wake_w, b"x")
+                except OSError:
+                    pass
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        if query:
+            def seed_done(rc: int, out: str) -> None:
+                res = self._parse_json(out)
+                if rc != 0 or not res:
+                    if len(query.split()) >= 3:
+                        emit(dim(f"… no YouTube seed for '{short(query, 40)}' — switching to AI radio"))
+                        self._start_radio_dj(query=query, target_count=target_count)
+                    else:
+                        emit(red(f"radio: no YouTube results for '{query}'"))
+                    return
+                vid = video_id(res[0].get("url"))
+                if not vid:
+                    emit(red(f"radio: could not extract seed video for '{query}'"))
+                    return
+                build_from_seeds([vid], set(), f"yt: {short(res[0].get('title') or query, 35)}")
+
+            self.jobs.append(Job("radio", [sys.executable, self.ytm_ctl(), "search", "-n", "1", query], seed_done))
+            return
+
+        pl = self.mpv.get("playlist") or []
+        cur = next((it for it in pl if it.get("current")), None)
+        ordered = ([cur] + [it for it in pl if it is not cur]) if cur else list(pl)
+        seeds: list[str] = []
+        seen: set[str] = set(self.played_vids)
+        for it in ordered:
+            fn = str(it.get("filename") or "")
+            v = video_id(fn)
+            if v:
+                seen.add(v)
+                if len(seeds) < 3 and v not in seeds:
+                    seeds.append(v)
+        if not seeds:
+            emit(red("radio: current queue has no YouTube video IDs to seed from"))
+            return
+        cur_name = self._item_meta(cur)[0] if cur else "current queue"
+        build_from_seeds(seeds, seen, f"yt: {short(cur_name, 35)}")
+
+    def _start_radio_dj(self, *, query: str | None, target_count: int) -> None:
+        replace = query is not None
+        p_block = self.player_block() if self.mpv.ensure() else "[PLAYER]\nstate: stopped"
+        topic = f"user request: {query}" if query else "based on the current track and queue vibe/era"
+        prompt = p_block + (
+            f"\n[TASK]\nBuild an {target_count}-track radio playlist ({topic}). "
+            f"Output ONLY {target_count} lines of:\n"
+            ">> radio_track <Artist - Track Title>\n"
+            "Mix closely related artists, deep cuts, and natural transitions; avoid repeating anything already in [PLAYER] queue. "
+            "No other text, no search_web.")
+
+        def on_resp(resp: str) -> None:
+            queries: list[str] = []
+            for ln in resp.splitlines():
+                s = ln.strip()
+                if s.startswith(">>") and s[2:].strip().lower().startswith("radio_track "):
+                    q = s[2:].strip()[12:].strip()
+                    if q:
+                        queries.append(q)
+            if not queries:
+                emit(red("radio: DJ returned no tracks"))
+                return
+            emit(dim(f"… resolving {len(queries)} AI radio tracks on YouTube"))
+            pl = self.mpv.get("playlist") or [] if (not replace and self.mpv.ensure()) else []
+            seen = ({self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")} | set(self.played_vids)) if not replace else set()
+
+            def resolve_one(q: str) -> dict[str, str] | None:
+                try:
+                    out = subprocess.check_output(
+                        [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
+                         "--print", "%(title)s\t%(duration_string)s\t%(url)s", f"ytsearch1:{q}"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=12,
+                    )
+                    for ln in out.splitlines():
+                        parts = ln.split("\t", 2)
+                        if len(parts) >= 3 and "/watch?" in parts[2]:
+                            dur = parts[1].strip()
+                            return {"title": parts[0].strip(), "duration": "" if dur in ("", "NA") else dur, "url": parts[2].strip()}
+                except Exception:
+                    pass
+                return None
+
+            def worker() -> None:
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    resolved = list(pool.map(resolve_one, queries[:target_count]))
+
+                def apply() -> None:
+                    picked: list[dict[str, str]] = []
+                    for rec in resolved:
+                        if not rec:
+                            continue
+                        k = self._meta_key(rec["url"])
+                        if k in seen:
+                            continue
+                        seen.add(k)
+                        picked.append(rec)
+                    label = f"dj: {short(query, 35)}" if query else "dj: current playlist"
+                    self._enqueue_radio_tracks(picked, replace=replace, label=label)
+
+                self.cbq.put(apply)
+                try:
+                    os.write(self.wake_w, b"x")
+                except OSError:
+                    pass
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        self.run_agy("chat", prompt, on_resp, f"dj radio ({self.cfg['model']}) ← {short(query or 'current playlist', 45)}")
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip() + "\n\n" + HELP)
+        return
+    App().run()
+
+
+if __name__ == "__main__":
+    main()

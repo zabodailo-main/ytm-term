@@ -1,0 +1,83 @@
+# ytm-term
+
+A light terminal music companion. It gives the experience of the `ytm-music` agent skill without running a full agent:
+
+- **Playback** through `mpv` + `yt-dlp` and the skill's `ytm-ctl` helper. It uses the same socket, `/tmp/ytm-mpv.sock`, so `ytm-term` and the agent skill can control the same player.
+- **Talk about music** through `agy -p` and a small custom agent (`ytm-dj`) on a cheap model (`gemini-4-hydrogen-low` by default).
+- **No idle cost:** while music plays and you're not typing, the app sits in `select()` with no timeout. That means **0 tokens and ~0 % CPU**; only `mpv` decodes audio. Activity happens only on a track or chapter change, or when you type.
+
+## Requirements
+
+`python3` (standard library only), `mpv`, `yt-dlp`, `agy` (logged in), and
+`~/.gemini/config/skills/ytm-music/scripts/ytm-ctl`.
+
+## Run
+
+```sh
+ytm-term            # symlinked from ~/bin/ytm-term
+```
+
+If something is already playing (for example, started by the agent skill), `ytm-term` attaches to it.
+`quit` leaves the music playing. `quit!` stops it.
+
+## Commands
+
+| Local (0 tokens) | |
+|---|---|
+| `play <query\|url>` | search YouTube and queue top 5 (0 tok; `play me/some/...` or `"..."` vs DJ) |
+| `album <query>` | one chaptered full-album video |
+| `radio [yt\|dj] [query]` | build ~18-track radio from current queue or seed (`yt` = 0 tok default, `dj` = AI-curated; `radio mode yt\|dj`) |
+| `search <query>` → `1`..`5` | pick a result to play (`add N` queues it) |
+| `add <query\|url\|N>` | append to the queue |
+| `t` `pause` `resume` | toggle / pause / resume |
+| `n` `b` | next / previous queue item (works across chapters and tracks) |
+| `]` `[` `ch N` `ch list` | chapters |
+| `.` `,` `>` `<` `[N]` · `seek +30\|1:30` | seek ±15s (or ±Ns, unshifted `.` / `,`) |
+| `=` `-` `[N]` · `v`/`vol N` · `m`/`mute` · `speed X` · `loop file\|all\|off` | volume (unshifted `=` / `-`, repeatable e.g. `===` / `---` for ±5% per char, or `v 70`), mute, speed, loop track/chapter or queue |
+| `q` (`N` / `jump N`) `rm N` `shuffle` `unshuffle` `stop` | queue (chapters shown as items; type `N` or `jump N` to play), shuffle all, stop |
+| `pl` · `save <name>` · `load\|pl add\|pl rm <name\|N>` | local saved playlists with cached chapter splits & shuffle order (0 tokens) |
+| `?` · `<cmd> ?` · `Tab` | show available commands or options for `<cmd>` · autocomplete commands, subcommands & saved playlists |
+| `s` / Enter | status line |
+
+| Companion (`agy -p`) | |
+|---|---|
+| any other text | talk to the DJ: recommendations, questions, "play something like…" |
+| `?text` | force a DJ request |
+| `info` / `info!` | liner-notes card for the current track (cached / refresh) |
+| `session on\|off` | a card on every track/chapter change |
+| `continue yt\|dj\|off` | end-of-queue shortlist & auto-play option 1 (`yt` = YouTube Mix at 0 tokens, default; `dj` = AI DJ) |
+| `opt [N]` | show or choose continuation option N (1 is the default) |
+| `web on\|off` | allow `search_web` fact checks (agent `ytm-dj` vs `ytm-dj-noweb`) |
+| `autoclean on\|off` | auto-delete temporary `agy -p` conversations after saving transcript locally (default `on`) |
+| `models` · `model` | list numbered `agy` models (lightest first), then type a number or `model <N\|id>` |
+| `tokens` | show session token usage |
+| `log [N\|all\|list\|hist\|clean\|id]` | show full `agy` session transcript (or clean leftover `agy` IDs) |
+
+Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
+
+## How the low token cost works
+
+| Technique | Effect |
+|---|---|
+| Custom agent `.agents/agents/ytm-dj*.md` with no or minimal tools | ~3.5k input tokens per call instead of ~10k with the default agent |
+| The DJ answers in plain text plus `>> <command>` lines (no `--json-schema`) | 1 turn instead of 4 |
+| Stateless calls with a compact `[PLAYER]` block and the last 4 exchanges | cost stays flat instead of growing like `--conversation` |
+| Cards cached in `~/.cache/ytm-ctl/notes` (shared with the skill) | replays cost 0 tokens |
+| At most one bundled `search_web` call, and only for facts | verified lore without tool loops |
+
+## Config
+
+`~/.config/ytm-term/config.json` (all keys optional):
+
+```json
+{ "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "auto_clean": true,
+  "ytm_ctl": "~/.gemini/config/skills/ytm-music/scripts/ytm-ctl",
+  "agy": "~/.local/bin/agy", "history_turns": 4, "debounce": 1.2, "print_timeout": "120s" }
+```
+
+## Notes
+
+- By default (`auto_clean: true`), `ytm-term` saves a local copy of each `agy -p` transcript (last 50 calls, in `~/.config/ytm-term/transcripts/`) and immediately deletes the temporary conversation from `agy` so your `agy` conversation list stays uncluttered. Use `log` (`log all`, `log hist`, `log <id>`) to inspect them, or `autoclean off` to keep them in `agy`.
+- Chaptered albums (and long uploads with timestamped descriptions) expand into individual items in `q` while keeping `mpv` on a single gapless stream. `shuffle` mixes across tracks, chapters, and timestamped tracks (`ytm-term` handles transitions over IPC at 0% idle CPU); `unshuffle` restores natural order.
+- Parsed URL titles, chapter/tracklist splits, and active queue state are persisted locally (`~/.config/ytm-term/url_cache.json` and `active_queue.json`), so restarting `ytm-term` restores your flattened and shuffled queue immediately without re-probing. Use `pl` (`save <name>`, `load <name|N>`, `pl add|rm <name|N>`) to save and reload playlists locally at 0 tokens.
+- If another tool restarts `mpv`, `ytm-term` reattaches on your next command. There is no polling.
