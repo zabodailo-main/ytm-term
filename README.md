@@ -45,7 +45,7 @@ If something is already playing (for example, started by the agent skill), `ytm-
 | `?text` | force a DJ request |
 | `info` / `info!` | liner-notes card for the current track (cached / refresh) |
 | `session on\|off` | a card on every track/chapter change |
-| `continue yt\|dj\|off` | end-of-queue shortlist & auto-play option 1 (`yt` = YouTube Mix at 0 tokens, default; `dj` = AI DJ) |
+| `continue yt\|dj\|off` | end-of-queue shortlist & auto-play option 1 (`yt` = YouTube Mix at 0 tokens, default; `dj` = AI DJ; paused while `loop file\|all` is active) |
 | `opt [N]` | show or choose continuation option N (1 is the default) |
 | `web on\|off` | allow `search_web` fact checks (agent `ytm-dj` vs `ytm-dj-noweb`) |
 | `autoclean on\|off` | auto-delete temporary `agy -p` conversations after saving transcript locally (default `on`) |

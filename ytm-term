@@ -1270,7 +1270,12 @@ class App:
             if need():
                 mpv.cmd("set_property", "loop-file", "inf" if arg == "file" else "no")
                 mpv.cmd("set_property", "loop-playlist", "inf" if arg == "all" else "no")
+                if arg in ("file", "all"):
+                    self._cancel_continuation()
                 emit(dim(f"loop: {arg}"))
+                if arg == "off" and self._continue_mode():
+                    vq, _ = self._sync_queue()
+                    self.check_continuation(mpv.props(), vq=vq)
         elif cmd in ("play", "album", "add", "search") and not arg:
             emit(dim(f"usage: {cmd} <query>"))
         elif cmd == "opt" and not arg:
@@ -1295,7 +1300,8 @@ class App:
         elif cmd == "continue" and not arg:
             mode = self._continue_mode()
             label = "yt (YouTube Mix, 0 tokens)" if mode == "yt" else ("dj (agy shortlist)" if mode == "dj" else "off")
-            emit(dim(f"auto-continue: {label} (use 'continue yt|dj|off')"))
+            paused = " — paused while loop is active" if mode and self._is_looped() else ""
+            emit(dim(f"auto-continue: {label}{paused} (use 'continue yt|dj|off')"))
         elif cmd == "continue" and arg in ("on", "off", "yt", "dj"):
             self.cfg["auto_continue"] = False if arg == "off" else ("dj" if arg == "dj" else "yt")
             emit(dim(f"auto-continue → {self._continue_mode() or 'off'}"))
@@ -3067,6 +3073,23 @@ class App:
         self.options, self.opt_urls, self.opt_choice = [], {}, 0
         self.opt_for = self.opt_queued_idx = self.opt_queued_choice = None
 
+    def _is_looped(self, props: dict[str, Any] | None = None) -> bool:
+        """Return True when either loop-file or loop-playlist is active in mpv."""
+        p = props if (props and "loop-file" in props and "loop-playlist" in props) else (
+            self.mpv.props(("loop-file", "loop-playlist")) if self.mpv.ensure() else {}
+        )
+        return self._loop_flag(p) is not None
+
+    def _cancel_continuation(self) -> None:
+        """Abort in-flight continuation jobs and remove any unplayed auto-queued track."""
+        for j in [j for j in self.jobs if j.kind in ("shortlist", "queue_opt")]:
+            j.kill()
+            self.jobs.remove(j)
+        if self.opt_queued_idx is not None and self.opt_queued_idx >= 0 and self.mpv.ensure():
+            if self.mpv.get("playlist-pos") != self.opt_queued_idx:
+                self.mpv.cmd("playlist-remove", self.opt_queued_idx)
+        self.reset_continuation()
+
     def _finale_state(self, p: dict[str, Any], vq: list[dict[str, Any]] | None = None) -> tuple[bool, bool]:
         if vq:
             cur_i = next((i for i, x in enumerate(vq) if x["current"]), None)
@@ -3081,7 +3104,7 @@ class App:
         return True, True  # unchaptered last item: prepare and queue right away
 
     def check_continuation(self, p: dict[str, Any], vq: list[dict[str, Any]] | None = None) -> None:
-        if not self._continue_mode():
+        if not self._continue_mode() or self._is_looped(p):
             return
         near, final = self._finale_state(p, vq=vq)
         if not near:
@@ -3106,10 +3129,10 @@ class App:
             self._request_shortlist_dj(p)
 
     def _finish_shortlist(self, source: str) -> None:
+        if self.user_stopped or self._is_looped():
+            return
         self.opt_source = source
         self.show_options()
-        if self.user_stopped:
-            return
         if self.mpv.ensure():
             self.check_continuation(self.mpv.props())
         elif self._continue_mode():
@@ -3123,6 +3146,8 @@ class App:
                 "--playlist-items", "2:14", "--print", "%(title)s\t%(duration_string)s\t%(url)s", mix_url]
 
         def done(rc: int, out: str) -> None:
+            if self.user_stopped or self._is_looped():
+                return
             pl = self.mpv.get("playlist") or [] if self.mpv.ensure() else []
             seen = set(self.played_vids) | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
             opts: list[tuple[str, str]] = []
@@ -3208,7 +3233,7 @@ class App:
             self.start_play(url, chapters=self.opt_chapters, label=self.options[idx][0])
 
     def queue_option(self) -> None:
-        if not self.options or self.user_stopped:
+        if not self.options or self.user_stopped or self._is_looped():
             return
         idx = self.opt_choice
         query = self.options[idx][0]
@@ -3228,7 +3253,8 @@ class App:
         self.opt_queued_choice = idx
 
         def done(rc: int, out: str) -> None:
-            if self.opt_queued_choice != idx or self.user_stopped:
+            if self.opt_queued_choice != idx or self.user_stopped or self._is_looped():
+                self.opt_queued_idx = None
                 return
             res = self._parse_json(out)
             if rc != 0 or not res:
