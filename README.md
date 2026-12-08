@@ -42,7 +42,7 @@ If something is already playing (for example, started by the agent skill), `ytm-
 |---|---|
 | `play <query\|url>` | search YouTube and queue top 5 (0 tok; `play me/some/...` or `"..."` vs DJ) |
 | `album <query>` | one chaptered full-album video |
-| `radio [yt\|dj] [query]` | build ~18-track radio from current queue or seed (`yt` = 0 tok default, `dj` = AI-curated; `radio mode yt\|dj`) |
+| `radio [yt\|dj] [N] [query]` | build an N-track radio (default `radio_size` 18; 5–100) from current queue or seed (`yt` = 0 tok default, `dj` = AI-curated; `radio mode yt\|dj`). A leading number in 5–100 is the size, so `radio 50 cent` means 50 tracks seeded by "cent"; write `radio 18 50 cent` to seed with "50 cent" |
 | `search <query>` → `1`..`5` | pick a result to play (`add N` queues it) |
 | `add <query\|url\|N>` | append to the queue |
 | `t` `pause` `resume` | toggle / pause / resume |
@@ -50,8 +50,10 @@ If something is already playing (for example, started by the agent skill), `ytm-
 | `]` `[` `ch N` `ch list` | chapters |
 | `.` `,` `>` `<` `[N]` · `seek +30\|1:30` | seek ±15s (or ±Ns, unshifted `.` / `,`) |
 | `=` `-` `[N]` · `v`/`vol N` · `m`/`mute` · `speed X` · `loop file\|all\|off` | volume (unshifted `=` / `-`, repeatable e.g. `===` / `---` for ±5% per char, or `v 70`), mute, speed, loop track/chapter or queue |
-| `q` (`N` / `jump N`) `rm N` `shuffle` `unshuffle` `stop` | queue (chapters shown as items; type `N` or `jump N` to play), shuffle all, stop |
-| `pl` · `save <name>` · `load\|pl add\|pl rm <name\|N>` | local saved playlists with cached chapter splits & shuffle order (0 tokens) |
+| `q` (`N` / `jump N`) `rm N` `shuffle` `unshuffle` `dedupe` `stop` | queue (chapters shown as items; type `N` or `jump N` to play), shuffle all, remove repeated sources, stop |
+| `pl` · `save <name>` · `load\|pl add\|pl rm\|pl show <name\|N>` · `pl rename <name\|N> <new>` | local saved playlists with cached chapter splits & shuffle order (0 tokens) |
+| `pl import <file\|playlist URL> [name]` · `pl export <name\|N> [file\|dir]` | import M3U / URL lists / YouTube or YT Music playlists (saved, not played); export as M3U (default `./<name>.m3u`) |
+| `hist [N\|clear]` | recently played tracks, newest first (type `N` to replay); long items resume where you left off |
 | `?` · `<cmd> ?` · `Tab` | show available commands or options for `<cmd>` · autocomplete commands, subcommands & saved playlists |
 | `s` / Enter | status line |
 
@@ -88,8 +90,14 @@ Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
 ```json
 { "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "auto_clean": true,
   "history_turns": 4, "debounce": 1.2, "print_timeout": "120s", "ipc_timeout": 1.0,
-  "mpv": "", "ytdlp": "", "agy": "", "socket": "", "ytm_ctl": "" }
+  "mpv": "", "ytdlp": "", "agy": "", "socket": "", "ytm_ctl": "",
+  "radio_size": 18, "radio_skip_recent": 100, "resume_min": 20 }
 ```
+
+Listening keys:
+- `radio_size`: default number of radio tracks (5–100); `radio N` overrides it once.
+- `radio_skip_recent`: radio and up-next skip videos from this many recent plays (`0` = this session only).
+- `resume_min`: media at least this many minutes long resumes where you left it (`0` = off).
 
 Tool and socket keys are empty (auto-detect) by default:
 - `mpv`, `ytdlp`, `agy`: a path or command name. If the configured path does not exist, the normal search is used.
@@ -111,6 +119,9 @@ At startup, `ytm-term` prints a `⚠ config:` warning and falls back to the defa
 - By default (`auto_clean: true`), `ytm-term` saves a local copy of each `agy -p` transcript (last 50 calls, in `~/.config/ytm-term/transcripts/`) and immediately deletes the temporary conversation from `agy` so your `agy` conversation list stays uncluttered. Use `log` (`log all`, `log hist`, `log <id>`) to inspect them, or `autoclean off` to keep them in `agy`.
 - Chaptered albums (and long uploads with timestamped descriptions) expand into individual items in `q` while keeping `mpv` on a single gapless stream. `shuffle` mixes across tracks, chapters, and timestamped tracks (`ytm-term` handles transitions over IPC at 0% idle CPU); `unshuffle` restores natural order.
 - Parsed URL titles, chapter/tracklist splits, and active queue state are persisted locally (`~/.config/ytm-term/url_cache.json` and `active_queue.json`), so restarting `ytm-term` restores your flattened and shuffled queue immediately without re-probing. Use `pl` (`save <name>`, `load <name|N>`, `pl add|rm <name|N>`) to save and reload playlists locally at 0 tokens.
+- Play history is kept in `~/.config/ytm-term/plays.jsonl` (newest 2,000 entries) and resume points in
+  `resume.json` (newest 100). Both stay local; `hist clear` wipes the history. Playing a long item to the end
+  clears its resume point; `seek 0` restarts from the beginning after a resume.
 - If another tool restarts `mpv`, `ytm-term` reattaches on your next command. There is no polling.
 
 ## Development

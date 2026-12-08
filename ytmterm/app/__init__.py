@@ -20,6 +20,7 @@ from .. import jobs, paths
 from ..commands import CMD_ALIASES, CMD_SPEC, HELP
 from ..config import load_config
 from ..ipc import Mpv
+from ..plays import load_plays, load_resume
 from ..term import LAST_SUBMITTED, PROMPT_RL, READING, bold, cyan, dim, emit, magenta, red, yellow
 from ..text import fmt_time, is_urlish, parse_seek, short, video_id
 from ..tools import resolve_mpv, resolve_socket
@@ -29,10 +30,11 @@ from .playback import PlaybackMixin
 from .playqueue import QueueMixin
 from .playlists import PlaylistsMixin
 from .dj import DjMixin
+from .listening import ListeningMixin
 from .radio import RadioMixin
 
 
-class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMixin):
+class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMixin, ListeningMixin):
     """Interactive REPL: owns state, the select loop and command dispatch; behavior lives in the mixins."""
 
     STATUS_FALLBACK = 0.4  # seconds to wait for playback-restart before printing status after a seek
@@ -100,6 +102,12 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         self._comp_queue: list[tuple[int, str]] = []
         self._comp_chapters: list[tuple[int, str]] = []
         self._comp_matches: list[str] = []
+        # listening state (play history, resume points)
+        self.plays: list[dict[str, Any]] = load_plays(paths.PLAYS_PATH)
+        self.hist_view: list[dict[str, Any]] = []
+        self.resume: dict[str, dict[str, Any]] = load_resume(paths.RESUME_PATH)
+        self.resume_left: str | None = None  # item the user just left (keep its resume point)
+        self.resume_skip: str | None = None  # item started at an explicit chapter (don't resume)
         self._load_url_cache()
 
     # ── loop ────────────────────────────────────────────────────────────────
@@ -174,6 +182,8 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
                 else:
                     job.kill()
             mpv_connected = self.mpv.sock is not None
+            if mpv_connected:
+                self.safe(lambda: self._save_resume_point(leaving=False))
             self._save_active_queue()
             self._save_url_cache()
             self.mpv.close()
@@ -243,6 +253,8 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
                 self.pending.clear()
                 self.deadline = None
                 if not self.loading:
+                    if not self.user_stopped and self.last_key:
+                        self._resume_finished(self.last_key[0])
                     self.last_key = None
                     self._reset_queue_state()
                     pending_cont = (
@@ -278,6 +290,8 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
                 if val is None:
                     continue
                 if name in ("pause", "speed"):
+                    if name == "pause" and val is True:
+                        self._save_resume_point(leaving=False)
                     self._arm_vtrack_timer()
                     continue
                 if name == "playlist-pos":
@@ -312,8 +326,17 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         if key == self.last_key and not force:
             return
         new_track = self.last_key is None or key[:2] != self.last_key[:2]
+        prev_path = self.last_key[0] if self.last_key else None
         self.last_key = key
         self.user_stopped = False
+        resumed = None
+        if new_track:
+            if prev_path and prev_path != props.get("path"):
+                self._resume_finished(prev_path)
+            self.resume_left = None
+            resumed = self._maybe_resume(props)
+            if resumed is not None:
+                props = dict(props, **{"time-pos": resumed})
         if props.get("path"):
             vid = video_id(props["path"])
             if vid:
@@ -325,6 +348,8 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         cur = next((x for x in vq if x["current"]), None)
         if cur:
             self.active_vitem = cur["key"]
+        # after a resume seek the chapter isn't settled yet: log the whole item
+        self._record_play(cur if resumed is None else None, props)
         self._arm_vtrack_timer(p)
         emit(self.status_line(props))
         if new_track and self.opt_queued_idx is not None and props.get("playlist-pos") == self.opt_queued_idx:
@@ -421,6 +446,9 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
             if self.pick_mode == "playlists" and self.saved_playlists and 0 <= i < len(self.saved_playlists):
                 self.load_playlist(cmd)
                 return True
+            if self.pick_mode == "history" and 0 <= i < len(self.hist_view):
+                self.replay_history(i)
+                return True
             if self.pick_mode == "queue":
                 self.jump_queue(int(cmd))
                 return True
@@ -510,6 +538,10 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
             emit(dim("usage: rm <queue idx> (see 'q')"))
         elif cmd == "rm" and arg.isdigit():
             self.remove_queue(int(arg))
+        elif cmd in ("hist", "history"):
+            self.show_history(arg)
+        elif cmd == "dedupe" and not arg:
+            self.dedupe_queue()
         elif cmd == "shuffle" and not arg:
             self.shuffle_queue()
         elif (cmd == "unshuffle" and not arg) or (cmd == "shuffle" and arg == "off"):

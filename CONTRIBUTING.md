@@ -35,12 +35,13 @@
 | `ytmterm/tools.py` | `run_tool`, `find_bin`/`BIN_DIRS`, Flatpak mpv, `resolve_mpv`/`resolve_socket`, `mpv_argv` |
 | `ytmterm/term.py` | Colors, prompts, `emit` (with the `SINK` test hook), readline import |
 | `ytmterm/text.py` | Pure parsing/formatting helpers (`parse_seek`, `parse_desc_tracks`, `video_id`, `parse_json`, ...) |
+| `ytmterm/plays.py`, `playlist_io.py` | Play log and resume store (`plays.jsonl`, `resume.json`); M3U/URL-list import/export |
 | `ytmterm/notes.py`, `ipc.py`, `jobs.py` | Notes cache, `Mpv` JSON-IPC client, background `Job` |
 | `ytmterm/commands.py` | `HELP`, `CMD_SPEC`, command aliases (help text and Tab completion) |
 | `ytmterm/youtube.py`, `player.py` | yt-dlp search and ranking; mpv launch/replace |
 | `ytmterm/doctor.py`, `cli.py` | `--doctor`; argument parsing, `--helper`, `main()` |
 | `ytmterm/app/__init__.py` | `App`: event loop, input, status, `dispatch` |
-| `ytmterm/app/{repl,playback,playqueue,playlists,dj,radio}.py` | `App` mixins, one area each |
+| `ytmterm/app/{repl,playback,playqueue,playlists,dj,radio,listening}.py` | `App` mixins, one area each (`listening`: history, resume, dedupe) |
 
 Rules for the package:
 
@@ -81,6 +82,7 @@ macOS and Linux regardless of what is installed.
 | `tests/test_robustness.py` | Atomic writes, corrupt state files, config validation, tool error classes (`run_tool`, `search_outcome`), IPC timeouts, deferred status after seek, per-run `agy` stderr |
 | `tests/test_portability.py` | `find_bin`, Flatpak mpv, socket precedence, `mpv_argv`, built-in `--helper search\|play` (fake yt-dlp / fake mpv IPC), `ytm-ctl` legacy mode, no-`agy` mode, `--doctor`, `install.sh` |
 | `tests/test_layout.py` | Launcher via symlink, per-module standalone import, no duplicate `App`/mixin methods, read-only `yt` view |
+| `tests/test_listening.py` | Play history, resume points, `dedupe`, `pl show\|rename\|import\|export`, M3U, radio size, new config keys |
 | `tests/fixtures/*_v1.json` | Synthetic examples of current on-disk formats |
 
 ### Writing tests

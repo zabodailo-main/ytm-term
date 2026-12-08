@@ -5,15 +5,19 @@ from __future__ import annotations
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any
 
-from .. import paths
+from .. import jobs, paths
 from ..config import atomic_write_text
+from ..playlist_io import is_remote_playlist, parse_playlist_text, to_m3u
 from ..term import bold, cyan, dim, emit, green, red
+from ..text import short
+from ..tools import find_bin
 
 
 class PlaylistsMixin:
-    """Local saved playlists (`pl save|load|add|rm`)."""
+    """Local saved playlists (`pl save|load|add|rm|show|rename|import|export`)."""
 
     @staticmethod
     def _playlist_slug(name: str) -> str:
@@ -80,10 +84,31 @@ class PlaylistsMixin:
                 self.remove_playlist(rest)
             else:
                 emit(dim("usage: pl rm <name|N>"))
+        elif sub in ("show", "cat"):
+            if rest:
+                self.show_playlist(rest)
+            else:
+                emit(dim("usage: pl show <name|N>"))
+        elif sub in ("rename", "mv"):
+            if rest:
+                self.rename_playlist(rest)
+            else:
+                emit(dim("usage: pl rename <name|N> <new name>"))
+        elif sub == "import":
+            if rest:
+                self.import_playlist(rest)
+            else:
+                emit(dim("usage: pl import <file.m3u|urls.txt|YouTube playlist URL> [name]"))
+        elif sub == "export":
+            if rest:
+                self.export_playlist(rest)
+            else:
+                emit(dim("usage: pl export <name|N> [file.m3u|dir]"))
         elif self._resolve_playlist(s) is not None:
             self.load_playlist(s)
         else:
-            emit(dim("usage: pl [list] | pl save <name> | pl load|add|rm <name|N>"))
+            emit(dim("usage: pl [list] | pl save <name> | pl load|add|rm|show <name|N> | "
+                     "pl rename <name|N> <new> | pl import <src> [name] | pl export <name|N> [file]"))
 
     def list_playlists(self) -> None:
         """List locally saved playlists (0 tokens); type a number afterward to load."""
@@ -100,7 +125,7 @@ class PlaylistsMixin:
             stamp = str(it.get("updated_at") or "")[:10]
             num = bold(f"{i:>2}")
             lines.append(f"  {num}. {it.get('name', it['_path'].stem)}{sh}  {dim(f'({cnt} tracks · {stamp})')}")
-        lines.append(dim("  type a number to load, or 'pl save|load|add|rm <name|N>'"))
+        lines.append(dim("  type a number to load, or 'pl save|load|add|rm|show <name|N>'"))
         emit("\n".join(lines))
 
     def save_playlist(self, name: str) -> None:
@@ -267,3 +292,161 @@ class PlaylistsMixin:
             return
         self.saved_playlists = self._read_playlists()
         emit(dim(f"deleted playlist '{data.get('name', spec)}'"))
+
+    # ── show / rename / import / export ───────────────────────────────────────
+    def _playlist_and_rest(self, spec: str) -> tuple[dict[str, Any] | None, str]:
+        """Split '<name|N> <rest>' where the name may contain spaces (longest matching prefix wins)."""
+        words = spec.split()
+        for n in range(len(words), 0, -1):
+            data = self._resolve_playlist(" ".join(words[:n]))
+            if data is not None:
+                return data, " ".join(words[n:])
+        return None, ""
+
+    def _write_playlist(self, path: Path, payload: dict[str, Any]) -> bool:
+        try:
+            atomic_write_text(path, json.dumps(payload, indent=2))
+        except OSError as exc:
+            emit(red(f"could not write playlist: {exc}"))
+            return False
+        self.saved_playlists = self._read_playlists()
+        return True
+
+    def show_playlist(self, spec: str) -> None:
+        """List the sources of a saved playlist without loading it."""
+        data = self._resolve_playlist(spec)
+        if not data:
+            emit(red(f"playlist '{spec}' not found (run 'pl' to list)"))
+            return
+        sources = [src for src in (data.get("sources") or []) if isinstance(src, dict) and src.get("url")]
+        flags = [f"{len(sources)} source(s)", f"{data.get('tracks_count') or len(sources)} track(s)"]
+        if data.get("shuffled"):
+            flags.append("shuffled")
+        if data.get("removed_items"):
+            flags.append(f"{len(data['removed_items'])} removed")
+        flags.append(f"updated {str(data.get('updated_at') or '')[:16]}")
+        lines = [bold(str(data.get("name") or data["_path"].stem)) + dim("  " + " · ".join(flags))]
+        for i, src in enumerate(sources, 1):
+            ch = src.get("chapters")
+            n_ch = len(ch["items"]) if isinstance(ch, dict) and isinstance(ch.get("items"), list) else 0
+            extra = " · ".join(x for x in (str(src.get("duration") or ""), f"{n_ch} tracks" if n_ch > 1 else "") if x)
+            lines.append(f"  {dim(f'{i:>2}.')} {short(src.get('title') or src['url'], 72)}" + (dim(f"  {extra}") if extra else ""))
+        lines.append(dim("  'pl load <name|N>' to play · 'pl export <name|N> [file]' to share as M3U"))
+        emit("\n".join(lines))
+
+    def rename_playlist(self, spec: str) -> None:
+        data, new = self._playlist_and_rest(spec)
+        if not data:
+            emit(red(f"playlist not found in '{spec}' (run 'pl' to list)"))
+            return
+        new = new.strip()
+        if not new:
+            emit(dim("usage: pl rename <name|N> <new name>"))
+            return
+        old_path: Path = data["_path"]
+        new_path = paths.PLAYLISTS_DIR / f"{self._playlist_slug(new)}.json"
+        if new_path != old_path and new_path.exists():
+            emit(red(f"a playlist saved as '{new_path.stem}' already exists — pick another name or 'pl rm' it first"))
+            return
+        old_name = data.get("name") or old_path.stem
+        payload = {k: v for k, v in data.items() if k != "_path"}
+        payload["name"] = new
+        if not self._write_playlist(new_path, payload):
+            return
+        if new_path != old_path:
+            try:
+                old_path.unlink()
+            except OSError:
+                pass
+            self.saved_playlists = self._read_playlists()
+        emit(green(f"✓ renamed '{old_name}' → '{new}'"))
+
+    def export_playlist(self, spec: str) -> None:
+        """Write a saved playlist as extended M3U (default: ./<name>.m3u)."""
+        data, dest = self._playlist_and_rest(spec)
+        if not data:
+            emit(red(f"playlist not found in '{spec}' (run 'pl' to list)"))
+            return
+        sources = [src for src in (data.get("sources") or []) if isinstance(src, dict) and src.get("url")]
+        stem = data["_path"].stem
+        target = Path(dest).expanduser() if dest else Path.cwd() / f"{stem}.m3u"
+        if target.is_dir():
+            target = target / f"{stem}.m3u"
+        try:
+            atomic_write_text(target, to_m3u(sources))
+        except OSError as exc:
+            emit(red(f"could not export playlist: {exc}"))
+            return
+        emit(green(f"+ exported '{data.get('name') or stem}' → {target.resolve()}") + dim(f" ({len(sources)} entries)"))
+
+    def _save_imported(self, name: str, entries: list[dict[str, str]]) -> None:
+        name = name.strip() or "imported"
+        path = paths.PLAYLISTS_DIR / f"{self._playlist_slug(name)}.json"
+        if path.exists():
+            emit(red(f"a playlist saved as '{path.stem}' already exists — add a name: 'pl import <src> <new name>'"))
+            return
+        sources = []
+        for e in entries:
+            self._remember_meta(e["url"], title=e.get("title") or None, duration=e.get("duration") or None)
+            sources.append({"url": e["url"], "meta_key": self._meta_key(e["url"]), "title": e.get("title") or "",
+                            "duration": e.get("duration") or "", "author": "", "chapters": None, "probed": False})
+        payload = {"name": name, "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "shuffled": False,
+                   "tracks_count": len(sources), "sources": sources, "removed_items": [], "queue_order": None}
+        if self._write_playlist(path, payload):
+            self._save_url_cache()
+            emit(green(f"+ imported '{name}' ") + dim(f"({len(sources)} track(s) · 'pl load {name}' to play)"))
+
+    def import_playlist(self, spec: str) -> None:
+        """Save an M3U / URL-list file or a YouTube playlist link as a local playlist (not played)."""
+        s = spec.strip()
+        first, _, rest = s.partition(" ")
+        if is_remote_playlist(first):
+            self._import_remote(first, rest.strip())
+            return
+        words = s.split()
+        for n in range(len(words), 0, -1):
+            src = Path(" ".join(words[:n])).expanduser()
+            if src.is_file():
+                name = " ".join(words[n:])
+                break
+        else:
+            emit(red(f"no such file or YouTube playlist link: {s}"))
+            return
+        try:
+            text = src.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            emit(red(f"could not read {src}: {exc}"))
+            return
+        entries = parse_playlist_text(text, base=src.parent)
+        if not entries:
+            emit(red(f"no URLs or media files found in {src}"))
+            return
+        self._save_imported(name or src.stem, entries)
+
+    def _import_remote(self, url: str, name: str) -> None:
+        ytdlp = find_bin("yt-dlp", str(self.cfg["ytdlp"]))
+        if not ytdlp:
+            emit(red("yt-dlp not found — needed to read YouTube playlists (see 'ytm-term --doctor')"))
+            return
+        emit(dim(f"… reading YouTube playlist {short(url, 60)}"))
+        argv = [ytdlp, "--flat-playlist", "--no-warnings", "--ignore-errors", "--playlist-items", "1:500",
+                "--print", "%(playlist_title)s\t%(title)s\t%(duration_string)s\t%(url)s", url]
+
+        def done(rc: int, out: str) -> None:
+            entries: list[dict[str, str]] = []
+            pl_title = ""
+            for ln in out.splitlines():
+                parts = ln.split("\t", 3)
+                if len(parts) < 4 or not parts[3].strip().startswith(("http://", "https://")):
+                    continue
+                pl_title = pl_title or ("" if parts[0].strip() == "NA" else parts[0].strip())
+                dur = parts[2].strip()
+                entries.append({"url": parts[3].strip(), "title": parts[1].strip(),
+                                "duration": "" if dur in ("", "NA") else dur})
+            if not entries:
+                last = out.strip().splitlines()[-1] if out.strip() else f"yt-dlp exit {rc}"
+                emit(red(f"import failed: {short(last, 100)}"))
+                return
+            self._save_imported(name or pl_title or "youtube playlist", entries)
+
+        self.jobs.append(jobs.Job("import", argv, done))

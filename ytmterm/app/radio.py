@@ -105,7 +105,7 @@ class RadioMixin:
             if self.user_stopped or self._is_looped():
                 return
             pl = self.mpv.get("playlist") or [] if self.mpv.ensure() else []
-            seen = set(self.played_vids) | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
+            seen = self._recent_vids() | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
             opts: list[tuple[str, str]] = []
             urls: dict[int, str] = {}
             for ln in out.splitlines():
@@ -229,7 +229,7 @@ class RadioMixin:
                     self.opt_queued_idx = None
                 return
             pl = self.mpv.get("playlist") or []
-            seen = set(self.played_vids) | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
+            seen = self._recent_vids() | {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")}
             pick = next((r for r in res if r.get("url") and self._meta_key(r["url"]) not in seen), res[0])
             if self.mpv.cmd("loadfile", pick["url"], "append"):
                 self.opt_queued_idx = len(pl)
@@ -259,11 +259,15 @@ class RadioMixin:
             mode, s = "dj", s[2:].strip()
         elif not from_dj and re.search(r"\b(ai|dj)\b", low):
             mode = "dj"
+        size = None
+        m = re.match(r"(\d+)(?:\s+|$)", s)
+        if m and 5 <= int(m.group(1)) <= 100:
+            size, s = int(m.group(1)), s[m.end():].strip()
         # Phrases like "radio based on current playlist" seed from active playback
         if not s or re.fullmatch(r"(?:ai\s+|dj\s+|yt\s+)?(?:based on|from)\s+(?:the\s+)?(?:current|this|my)\s+(?:playlist|queue|track|song|album|music).*?", s, re.I):
-            self.start_radio(mode=mode, query=None)
+            self.start_radio(mode=mode, query=None, target_count=size)
             return
-        self.start_radio(mode=mode, query=s)
+        self.start_radio(mode=mode, query=s, target_count=size)
 
     def _enqueue_radio_tracks(self, tracks: list[dict[str, str]], *, replace: bool, label: str) -> None:
         if not tracks:
@@ -289,7 +293,9 @@ class RadioMixin:
         self._save_url_cache()
         self._save_active_queue()
 
-    def start_radio(self, *, mode: str = "yt", query: str | None = None, target_count: int = 18) -> None:
+    def start_radio(self, *, mode: str = "yt", query: str | None = None, target_count: int | None = None) -> None:
+        if target_count is None:
+            target_count = int(self.cfg.get("radio_size", 18))
         if query is None and not self.mpv.ensure():
             emit(dim("nothing playing — try 'radio <artist or mood>'"))
             return
@@ -318,12 +324,13 @@ class RadioMixin:
 
     def _start_radio_yt(self, *, query: str | None, target_count: int) -> None:
         replace = query is not None
+        mix_len = min(100, max(25, target_count + 10))  # extra rows absorb skipped repeats
         emit(dim(f"… youtube radio (0 tok) ← {short(query, 55) if query else 'current playlist'}"))
 
         def build_from_seeds(seeds: list[str], seen: set[str], label: str) -> None:
             def worker() -> None:
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    fetched = list(pool.map(lambda v: self._fetch_rd_mix(v, 25), seeds[:3]))
+                    fetched = list(pool.map(lambda v: self._fetch_rd_mix(v, mix_len), seeds[:3]))
                 batches = [rows for rows, _ in fetched]
                 errors = [err for _, err in fetched if err]
 
@@ -379,7 +386,8 @@ class RadioMixin:
                 if not vid:
                     emit(red(f"radio: could not extract seed video for '{query}'"))
                     return
-                build_from_seeds([vid], set(), f"yt: {short(res[0].get('title') or query, 35)}")
+                # the seed itself always leads; only other recent plays are skipped
+                build_from_seeds([vid], self._recent_vids() - {vid}, f"yt: {short(res[0].get('title') or query, 35)}")
 
             self.jobs.append(jobs.Job("radio", self.search_argv(query, 1), seed_done))
             return
@@ -388,7 +396,7 @@ class RadioMixin:
         cur = next((it for it in pl if it.get("current")), None)
         ordered = ([cur] + [it for it in pl if it is not cur]) if cur else list(pl)
         seeds: list[str] = []
-        seen: set[str] = set(self.played_vids)
+        seen: set[str] = self._recent_vids()
         for it in ordered:
             fn = str(it.get("filename") or "")
             v = video_id(fn)
@@ -407,7 +415,7 @@ class RadioMixin:
         p_block = self.player_block() if self.mpv.ensure() else "[PLAYER]\nstate: stopped"
         topic = f"user request: {query}" if query else "based on the current track and queue vibe/era"
         prompt = p_block + (
-            f"\n[TASK]\nBuild an {target_count}-track radio playlist ({topic}). "
+            f"\n[TASK]\nBuild a radio playlist of {target_count} tracks ({topic}). "
             f"Output ONLY {target_count} lines of:\n"
             ">> radio_track <Artist - Track Title>\n"
             "Mix closely related artists, deep cuts, and natural transitions; avoid repeating anything already in [PLAYER] queue. "
@@ -426,7 +434,7 @@ class RadioMixin:
                 return
             emit(dim(f"… resolving {len(queries)} AI radio tracks on YouTube"))
             pl = self.mpv.get("playlist") or [] if (not replace and self.mpv.ensure()) else []
-            seen = ({self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")} | set(self.played_vids)) if not replace else set()
+            seen = {self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")} | self._recent_vids()
 
             resolve_errors: list[str] = []
 

@@ -288,7 +288,7 @@ class IsolatedCase(unittest.TestCase):
         "SESSIONS_LOG_PATH": "agy-sessions.jsonl", "TRANSCRIPTS_DIR": "transcripts",
         "URL_CACHE_PATH": "url_cache.json", "PLAYLISTS_DIR": "playlists",
         "NOTES_DIR": "notes", "ACTIVE_QUEUE_PATH": "active_queue.json", "AGY_ERR_DIR": "agyerr",
-        "BRAIN_DIR": "brain",
+        "BRAIN_DIR": "brain", "PLAYS_PATH": "plays.jsonl", "RESUME_PATH": "resume.json",
     }
 
     def setUp(self) -> None:

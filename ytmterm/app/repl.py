@@ -146,13 +146,15 @@ class ReplMixin:
                     cands.append(str(self.cfg["model"]))
         elif arg_idx == 2:
             sub = parts[1].lower()
-            if cmd == "pl" and sub in ("load", "l", "play", "add", "a", "append", "rm", "del", "delete", "remove", "save", "s"):
+            if cmd == "pl" and sub in ("load", "l", "play", "add", "a", "append", "rm", "del", "delete", "remove", "save", "s",
+                                       "show", "cat", "rename", "mv", "export"):
                 cands = [pl_rec["_path"].stem for pl_rec in self._read_playlists()]
             elif cmd == "radio" and sub == "mode":
                 cands = ["yt", "dj"]
 
         matches = [c for c in cands if c.startswith(text)]
-        if len(matches) == 1 and arg_idx == 1 and cmd == "pl" and matches[0] in ("save", "load", "add", "rm"):
+        if len(matches) == 1 and arg_idx == 1 and cmd == "pl" and matches[0] in (
+                "save", "load", "add", "rm", "show", "rename", "import", "export"):
             return [matches[0] + " "]
         return matches
 
@@ -185,7 +187,7 @@ class ReplMixin:
             lines = [
                 bold("Commands") + dim("  (Tab to autocomplete · '<cmd> ?' for command options · '?<text>' asks the DJ)"),
                 f"  {cyan('Playback')}   play  album  radio [yt|dj|mode]  add  search  t|pause|resume  stop  n|b  ch  .|,|seek  =|-|v  m  speed  loop",
-                f"  {cyan('Queue/PL')}   q|ls  jump  rm  shuffle|unshuffle  pl [list|save|load|add|rm]{pl_note}  save  load",
+                f"  {cyan('Queue/PL')}   q|ls  jump  rm  shuffle|unshuffle  dedupe  hist  pl [list|save|load|add|rm|show|rename|import|export]{pl_note}  save  load",
                 f"  {cyan('DJ & App')}   info|info!  session  continue  opt  web  autoclean  models|model  log  tokens  s  help  quit|quit!",
             ]
             emit("\n".join(lines))
@@ -205,7 +207,8 @@ class ReplMixin:
 
         if cmd == "pl" or cmd in ("save", "load"):
             if cmd == "pl" and not sub:
-                lines.append("  subcommands: list | save <name> | load <name|N> | add <name|N> | rm <name|N>")
+                lines.append("  subcommands: list | save <name> | load <name|N> | add <name|N> | rm <name|N> | show <name|N>\n"
+                             "               rename <name|N> <new> | import <file|YouTube playlist URL> [name] | export <name|N> [file]")
             pls = self._read_playlists()
             if pls:
                 preview = ", ".join(f"{i}:{p.get('name', p['_path'].stem)}" for i, p in enumerate(pls[:12], 1))

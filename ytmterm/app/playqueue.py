@@ -227,6 +227,8 @@ class QueueMixin:
 
     def _jump_to_vitem(self, item: dict[str, Any]) -> None:
         cur_pos = self.mpv.get("playlist-pos")
+        if item["ch"] is not None:
+            self.resume_skip = self._meta_key(str(item.get("filename") or ""))
         self.nav_target = item["key"]
         self.active_vitem = item["key"]
         if item["pos"] != cur_pos:
@@ -506,6 +508,8 @@ class QueueMixin:
             else:
                 emit(dim("at end of queue" if delta > 0 else "at start of queue"))
                 return
+        if vq[target_idx]["pos"] != p.get("playlist-pos"):
+            self._save_resume_point(p)
         self._jump_to_vitem(vq[target_idx])
 
     def jump_queue(self, idx: int) -> None:
@@ -513,10 +517,12 @@ class QueueMixin:
         if not self.mpv.ensure():
             emit(dim("nothing playing"))
             return
-        vq, _ = self._sync_queue()
+        vq, p = self._sync_queue()
         if not (0 <= idx < len(vq)):
             emit(dim(f"invalid queue index (0-{max(0, len(vq) - 1)})"))
             return
+        if vq[idx]["pos"] != p.get("playlist-pos"):
+            self._save_resume_point(p)
         self._jump_to_vitem(vq[idx])
 
     def remove_queue(self, idx: int) -> None:

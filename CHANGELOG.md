@@ -6,6 +6,24 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ## [Unreleased]
 
 ### Added
+- **Play history (Stage 4):** every track that starts (a chapter of an album counts as a track) is logged to
+  `~/.config/ytm-term/plays.jsonl` (newest 2,000 kept). `hist [N]` lists the last N (default 20), newest
+  first; type a number to play it again (chapters jump back to the right track). `hist clear` wipes it.
+  Alias: `history`.
+- **Recently played skip (Stage 4):** radio and up-next skip videos from the last `radio_skip_recent` plays
+  (default 100, `0` = this session only), not just the current session.
+- **Resume points (Stage 4):** media at least `resume_min` minutes long (default 20, `0` = off) remembers
+  its position when you skip away, replace it, stop, pause or quit, and resumes there the next time it
+  starts (`↻ resumed at mm:ss`; `seek 0` restarts). Playing it to the end clears the point; an explicit
+  chapter jump or `hist` replay does not resume. Stored in `resume.json` (newest 100).
+- **`dedupe` (Stage 4):** removes repeated sources from the queue, keeping the playing one (else the first).
+- **Playlist commands (Stage 4):** `pl show <name|N>` (sources, durations, chapter counts, without loading),
+  `pl rename <name|N> <new>` (refuses to overwrite another playlist), `pl export <name|N> [file|dir]`
+  (extended M3U, default `./<name>.m3u`), `pl import <file|YouTube playlist URL> [name]` (M3U/M3U8, plain URL
+  lists, local media paths; YouTube/YT Music playlists up to 500 entries via `yt-dlp --flat-playlist`).
+  Imports are saved, not played; an existing name is never overwritten.
+- **Radio size (Stage 4):** `radio [yt|dj] [N] [query]` builds an N-track radio (5–100); new config key
+  `radio_size` (default 18). A leading number in that range is read as the size.
 - **Self-contained playback and search (Stage 2):** `ytm-term` no longer needs `ytm-ctl`. Built-in helpers
   (`ytm-term --helper search|play`, run as background jobs so the UI never blocks) search with `yt-dlp`
   (chaptered albums ranked first for `album`) and launch a detached `mpv` with the same socket, pid and log
@@ -69,6 +87,13 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `Mpv.connect()` leaked a socket file descriptor when the socket file existed but mpv was gone.
 
 ### Tests
+- **Stage 4 listening:** `tests/test_listening.py` (28 tests; suite total 170): play-log append/compaction/
+  corrupt lines, `ago`, resume rules (min length, first 30 s, last minute), resume store bounds, M3U
+  round-trip and plain lists, history logging/listing/replay/clear, recent-play radio skip, resume
+  save-on-skip/pause and restore, cleared on natural finish, not restored on chapter jump/near end/
+  mid-play re-attach, `dedupe`, `pl show|rename|export|import` (file and YouTube via fake job, missing
+  yt-dlp), radio size parsing, new config keys. 9/9 mutations caught. Test state paths now also isolate
+  `plays.jsonl` and `resume.json`.
 - **Stage 3 layout:** `tests/test_layout.py` (5 tests; suite total 142): launcher via a symlink, each module
   imports on its own in a fresh interpreter (no import cycles), no method defined twice across `App` and
   its mixins, stdlib `queue` not shadowed by a submodule, and the read-only test facade. Tests now import the
@@ -97,6 +122,9 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stderr files. `FakeMpvServer` gained a `delay` knob, and the suite runs clean with `-W error::ResourceWarning`.
 
 ### Docs
+- README: `hist`, `dedupe`, new `pl` subcommands and radio size in Commands; `radio_size`,
+  `radio_skip_recent`, `resume_min` in Config; history/resume files in Notes. CONTRIBUTING: new modules and
+  test file. (A blocklist was considered for Stage 4 and dropped.)
 - CONTRIBUTING: `ytmterm/` code layout, where to put new code, module-qualified patchable state, how tests
   patch through the `yt` view. README: Development notes on the launcher + package.
 - README: requirements (agy optional, Flatpak mpv, Python ≥ 3.9), "Install & check" (`install.sh`,

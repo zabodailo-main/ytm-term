@@ -103,6 +103,8 @@ class PlaybackMixin:
             self.jobs.remove(j)
         self.after_play.clear()
         self.after_play_fn = None
+        if self.mpv.sock is not None:
+            self._save_resume_point()
         route = "youtube url" if target.startswith(("http://", "https://")) else (
             "youtube album search" if chapters else "youtube search")
         emit(dim(f"… {route} → {short(label or target, 70)}"))
@@ -245,6 +247,7 @@ class PlaybackMixin:
         self._clear_active_queue()
         self.reset_continuation()
         if self.mpv.ensure():
+            self._save_resume_point()
             self.mpv.cmd("quit")
         else:
             emit(dim("nothing playing"))
