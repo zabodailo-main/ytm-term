@@ -33,7 +33,7 @@ class UrlCacheTest(IsolatedCase):
         for i, k in enumerate(("k1", "k2", "k3")):
             app._remember_meta(k, title=f"T{i}")
             app.url_ts[k] = 100.0 + i
-        with mock.patch.object(yt, "MAX_URL_CACHE", 2):
+        with mock.patch.object(yt.paths, "MAX_URL_CACHE", 2):
             app._save_url_cache()
         reloaded = self.make_app()
         self.assertEqual(set(reloaded.url_meta), {"k2", "k3"})

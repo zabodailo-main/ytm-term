@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -22,21 +20,40 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
-def load_module() -> Any:
-    """Import the extension-less `ytm-term` script as module `ytm_term` (cached)."""
-    if "ytm_term" in sys.modules:
-        return sys.modules["ytm_term"]
-    loader = importlib.machinery.SourceFileLoader("ytm_term", str(ROOT / "ytm-term"))
-    spec = importlib.util.spec_from_loader("ytm_term", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["ytm_term"] = mod
-    loader.exec_module(mod)
-    mod.USE_COLOR = False
-    return mod
+sys.path.insert(0, str(ROOT))
+
+from ytmterm import (cli, commands, config, doctor, ipc, jobs, notes, paths, player,  # noqa: E402
+                     term, text, tools, youtube)
+from ytmterm import app as app_pkg  # noqa: E402
+
+term.USE_COLOR = False
 
 
-yt = load_module()
+class ModuleView:
+    """Read-only view over the ytmterm modules, so tests can write `yt.find_bin`, `yt.App`, `yt.paths`.
+
+    Patch state on the module that owns it (`yt.paths.CONFIG_PATH`, `yt.tools.BIN_DIRS`, `yt.jobs.Job`,
+    `yt.term.SINK`); setting through the view raises so a patch can never silently miss.
+    """
+
+    def __init__(self, **modules: Any) -> None:
+        object.__setattr__(self, "_modules", modules)
+
+    def __getattr__(self, name: str) -> Any:
+        mods = object.__getattribute__(self, "_modules")
+        if name in mods:
+            return mods[name]
+        for mod in mods.values():
+            if hasattr(mod, name):
+                return getattr(mod, name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"patch {name!r} on its owning module (e.g. yt.paths / yt.tools / yt.jobs)")
+
+
+yt = ModuleView(paths=paths, config=config, tools=tools, term=term, text=text, notes=notes, ipc=ipc, jobs=jobs,
+                commands=commands, youtube=youtube, player=player, doctor_mod=doctor, cli=cli, app=app_pkg)
 
 
 def yurl(vid: str) -> str:
@@ -277,21 +294,22 @@ class IsolatedCase(unittest.TestCase):
     def setUp(self) -> None:
         # short dir: macOS limits Unix socket paths to ~104 bytes
         self.tmp = Path(tempfile.mkdtemp(prefix="ytmt", dir="/tmp" if os.path.isdir("/tmp") else None))
-        self._saved = {a: getattr(yt, a) for a in (*self.PATH_ATTRS, "SOCKET_PATH", "emit", "BIN_DIRS")}
+        self._saved = [(paths, a, getattr(paths, a)) for a in (*self.PATH_ATTRS, "SOCKET_PATH")]
+        self._saved += [(tools, "BIN_DIRS", tools.BIN_DIRS), (term, "SINK", term.SINK)]
         for attr, rel in self.PATH_ATTRS.items():
-            setattr(yt, attr, self.tmp / rel)
-        yt.AGY_ERR_DIR.mkdir()
+            setattr(paths, attr, self.tmp / rel)
+        paths.AGY_ERR_DIR.mkdir()
         # hermetic binary lookup: only tools a test puts in self.bin are found (same on macOS and Linux)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        yt.BIN_DIRS = ()
+        tools.BIN_DIRS = ()
         self._saved_env = {k: os.environ.get(k) for k in ("PATH", "YTM_MPV_SOCKET", "XDG_RUNTIME_DIR")}
         os.environ["PATH"] = str(self.bin)
         os.environ.pop("YTM_MPV_SOCKET", None)
         self.sock_path = str(self.tmp / "mpv.sock")
-        yt.SOCKET_PATH = self.sock_path
+        paths.SOCKET_PATH = self.sock_path
         self.out: list[str] = []
-        yt.emit = lambda text="": self.out.append(str(text))
+        term.SINK = self.out.append
         self.server: FakeMpvServer | None = None
         self.apps: list[Any] = []
 
@@ -305,8 +323,8 @@ class IsolatedCase(unittest.TestCase):
                     pass
         if self.server:
             self.server.close()
-        for attr, val in self._saved.items():
-            setattr(yt, attr, val)
+        for mod, attr, val in self._saved:
+            setattr(mod, attr, val)
         for key, val in self._saved_env.items():
             if val is None:
                 os.environ.pop(key, None)

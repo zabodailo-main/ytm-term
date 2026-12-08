@@ -6,17 +6,15 @@ import contextlib
 import io
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 from helpers import ROOT, IsolatedCase, yt, yurl
-from test_robustness import FakeJob, write_tool
+from test_robustness import write_tool
 
 # A tiny stand-in for mpv: serves JSON-IPC on --input-ipc-server, answers pid/media-title, exits on quit.
 FAKE_MPV = r'''
@@ -52,7 +50,7 @@ class FindBinTest(IsolatedCase):
         extra = self.tmp / "extra"
         extra.mkdir()
         in_dir = write_tool(extra / "mpv", "")
-        yt.BIN_DIRS = (extra,)
+        yt.tools.BIN_DIRS = (extra,)
         self.assertEqual(yt.find_bin("mpv"), in_dir)
         on_path = write_tool(self.bin / "mpv", "")
         self.assertEqual(yt.find_bin("mpv"), on_path)  # PATH beats BIN_DIRS
@@ -82,7 +80,7 @@ class FlatpakMpvTest(IsolatedCase):
 
     def test_resolve_mpv(self) -> None:
         self.assertEqual(yt.resolve_mpv("flatpak"), "flatpak")
-        with mock.patch.object(yt, "flatpak_mpv_available", return_value=True):
+        with mock.patch.object(yt.tools, "flatpak_mpv_available", return_value=True):
             with mock.patch.object(yt.sys, "platform", "linux"):
                 self.assertEqual(yt.resolve_mpv(), "flatpak")
             with mock.patch.object(yt.sys, "platform", "darwin"):

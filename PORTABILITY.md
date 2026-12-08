@@ -55,8 +55,8 @@ Linuxbrew binaries live in `/home/linuxbrew/.linuxbrew/bin`, survive SteamOS upd
 ## 3. Current Portability Gaps in `ytm-term`
 
 > **Status (Stage 2):** the gaps below are addressed in code and covered by `tests/test_portability.py`
-> (steps 1–4 of §4). Remaining: on-device verification (step 5) — GNU readline redraws/Tab completion,
-> Flatpak audio, and running the test suite on Linux. `--doctor` does not probe the audio sink.
+> (steps 1–4 of §4) and were verified on a Steam Deck (step 5, 2026-12-08) without wrapper scripts.
+> `--doctor` does not probe the audio sink.
 
 - **Hard dependency on `ytm-ctl`:** `ytm-term` currently calls `~/.gemini/config/skills/ytm-music/scripts/ytm-ctl` for `play` (spawning `mpv`) and `search` (`yt-dlp`), even though IPC, event watching, oEmbed, YouTube Mix, and notes caching already live inside `ytm-term`.
 - **macOS-biased defaults (`DEFAULTS` in `ytm-term`):**
@@ -79,6 +79,6 @@ Feed this repo and checklist to `agy` on the Steam Deck to make `ytm-term` nativ
 | **2. Cross-platform `_find_bin()` & socket config** ✅ | Search `PATH`, `~/.local/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` for `mpv`, `yt-dlp`, `agy`; honor `"socket"` in `config.json` alongside `YTM_MPV_SOCKET` | `ytm-term`: `DEFAULTS`, `_ytdlp_bin()`, `SOCKET_PATH`, `ACTIVE_QUEUE_PATH` | Works cleanly on SteamOS without manual `config.json` overrides |
 | **3. Flatpak `mpv` (`io.mpv.Mpv`) fallback** ✅ (untested on device) | If native `mpv` is absent and `flatpak info io.mpv.Mpv` succeeds, spawn `flatpak run --filesystem=xdg-run/ytm-mpv:create io.mpv.Mpv --input-ipc-server=$XDG_RUNTIME_DIR/ytm-mpv/sock ...` and omit `ytdl_hook-ytdl_path` | `ytm-term`: player launch & socket discovery | `ytm-term` connects and plays audio using Discover's Flatpak `mpv` |
 | **4. `--doctor` & `install.sh`** ✅ (no audio-sink check) | Add `ytm-term --doctor` checking `python3`, `mpv`/Flatpak, `yt-dlp`, `agy` (optional), socket reachability, and audio sink; add `install.sh` symlinking `~/.local/bin/ytm-term` | `ytm-term`, `install.sh`, `README.md` | `./install.sh && ytm-term --doctor` succeeds cleanly |
-| **5. SteamOS runtime verification** ⏳ manual | Test GNU `readline` Tab completion, `emit()` redraws, `?`/`<cmd> ?`, `pl save`/`load`, background `quit`, and `radio yt` in Konsole & over SSH (`--ao=null` fallback for headless tests) | Local verification on Deck | All local commands pass at `0` tokens on SteamOS |
+| **5. SteamOS runtime verification** ✅ verified on Steam Deck (2026-12-08) | Test GNU `readline` Tab completion, `emit()` redraws, `?`/`<cmd> ?`, `pl save`/`load`, background `quit`, and `radio yt` in Konsole & over SSH (`--ao=null` fallback for headless tests) | Local verification on Deck | All local commands pass at `0` tokens on SteamOS |
 
 *(Note: Keep `~/.config/ytm-term/url_cache.json`, `active_queue.json`, and `playlists/` formats unchanged so playlists/caches copied from macOS continue loading immediately.)*

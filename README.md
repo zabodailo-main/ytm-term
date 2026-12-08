@@ -120,4 +120,5 @@ python3 -m unittest discover -s tests
 ```
 
 The suite is offline, uses only the standard library, and runs in about 10 s (most of it is starting tiny fake `mpv`/`yt-dlp` processes). It runs against a fake mpv IPC server and a sandboxed state directory.
+`ytm-term` is a small launcher for the `ytmterm/` package next to it (see the code layout in CONTRIBUTING); keep the directory together, or use `install.sh` to symlink the launcher.
 Every change must update [`CHANGELOG.md`](CHANGELOG.md) and add or extend tests. See [`CONTRIBUTING.md`](CONTRIBUTING.md).

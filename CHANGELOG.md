@@ -27,6 +27,12 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - New config key `ipc_timeout` (default `1.0` s) for mpv IPC requests.
 
 ### Changed
+- **Package layout (Stage 3):** the ~4,200-line `ytm-term` script is split into the `ytmterm/` package;
+  `ytm-term` is now a 12-line launcher (works through symlinks, so `install.sh` is unchanged). No behavior,
+  command, config or file-format change. Modules: `paths`, `config`, `tools` (binary discovery), `term`
+  (colors/prompt/`emit`), `text` (parsing), `notes`, `ipc` (`Mpv`), `jobs`, `commands` (help/spec), `youtube`
+  (yt-dlp search), `player` (mpv launch), `doctor`, `cli`; and `ytmterm/app/` with `App` composed of mixins
+  `repl`, `playback`, `playqueue`, `playlists`, `dj`, `radio`. Largest file is now ~720 lines.
 - **`ytm-ctl` is optional / legacy (Stage 2):** default `ytm_ctl`, `ytdlp` and `agy` config values are now
   empty (auto-detect) instead of macOS paths. Set `ytm_ctl` to keep using the script; a configured path that
   is missing warns once and uses the built-in helpers. Its "No playable video results" exit is treated as
@@ -63,6 +69,11 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `Mpv.connect()` leaked a socket file descriptor when the socket file existed but mpv was gone.
 
 ### Tests
+- **Stage 3 layout:** `tests/test_layout.py` (5 tests; suite total 142): launcher via a symlink, each module
+  imports on its own in a fresh interpreter (no import cycles), no method defined twice across `App` and
+  its mixins, stdlib `queue` not shadowed by a submodule, and the read-only test facade. Tests now import the
+  package (`tests/helpers.py` `yt` view) instead of loading the script with importlib, and patch state on the
+  owning module (`yt.paths`, `yt.tools`, `yt.jobs`, `yt.term.SINK`). Passes on Python 3.9, 3.12 and 3.15.
 - **Stage 2 portability:** `tests/test_portability.py` (30 tests; suite total 137). Covers binary discovery
   order, Flatpak detection/argv, socket precedence, built-in search against a fake `yt-dlp` (chapter
   ranking, flat search, missing/failing tool), `launch_player` against a fake mpv that serves IPC (pid file,
@@ -86,9 +97,11 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stderr files. `FakeMpvServer` gained a `delay` knob, and the suite runs clean with `-W error::ResourceWarning`.
 
 ### Docs
+- CONTRIBUTING: `ytmterm/` code layout, where to put new code, module-qualified patchable state, how tests
+  patch through the `yt` view. README: Development notes on the launcher + package.
 - README: requirements (agy optional, Flatpak mpv, Python ≥ 3.9), "Install & check" (`install.sh`,
   `--doctor`), new config keys `mpv`/`socket`, auto-detect semantics, legacy `ytm_ctl`.
-- PORTABILITY: steps 1–4 marked done; §1 quick start uses `install.sh`; step 5 (on-device) remains manual.
+- PORTABILITY: steps 1–5 marked done (step 5 verified on Steam Deck); §1 quick start uses `install.sh`.
 - CONTRIBUTING: POSIX `sh` and Python 3.9 rules, hermetic `PATH` in tests, `test_portability.py` layout row.
 - CONTRIBUTING: cross-platform rule (macOS + Linux), test-layout entry for `test_robustness.py`,
   and guidance on fake tools and a slow fake mpv.

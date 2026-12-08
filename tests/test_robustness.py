@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 import unittest
@@ -204,7 +203,7 @@ class SearchCallbackTest(IsolatedCase):
     def setUp(self) -> None:
         super().setUp()
         FakeJob.made = []
-        patcher = mock.patch.object(yt, "Job", FakeJob)
+        patcher = mock.patch.object(yt.jobs, "Job", FakeJob)
         patcher.start()
         self.addCleanup(patcher.stop)
         ctl = self.tmp / "ytm-ctl"
