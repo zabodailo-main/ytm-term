@@ -6,6 +6,14 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ## [Unreleased]
 
 ### Added
+- **History-aware DJ (Stage 5):** DJ chat, DJ up-next and `radio dj` prompts include a short `[RECENT]`
+  section with your last `dj_recent` distinct plays (default 10, `0` = off; ~15 tokens per line). Tracks
+  you skip with `n` within 30 s are marked `(skipped)` (this session only) so the DJ steers away from them.
+  The DJ is asked not to repeat recent plays.
+- **Token budget (Stage 5):** config `token_budget` (default `0` = off) or `tokens budget <N|Nk|off>` at
+  runtime. A warning prints once at 80% and once at 100%. Over budget, automatic DJ calls (Session Mode
+  cards on track change, DJ up-next shortlists) are skipped; requests you type still run, with a warning.
+  `tokens` shows usage against the budget.
 - **Play history (Stage 4):** every track that starts (a chapter of an album counts as a track) is logged to
   `~/.config/ytm-term/plays.jsonl` (newest 2,000 kept). `hist [N]` lists the last N (default 20), newest
   first; type a number to play it again (chapters jump back to the right track). `hist clear` wipes it.
@@ -87,6 +95,11 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `Mpv.connect()` leaked a socket file descriptor when the socket file existed but mpv was gone.
 
 ### Tests
+- **Stage 5 companion:** `tests/test_companion.py` (16 tests; suite total 186): `[RECENT]` order, dedupe,
+  limit, off/empty, skip marks, presence in chat/up-next/radio prompts; skip detection (`n` within 30 s,
+  not after, never `b`); budget warnings at 80%/100% once, automatic calls paused, explicit calls warned,
+  cards/up-next marked automatic, `tokens budget` parsing, lowering the budget, no budget; config
+  validation. 10/10 mutations caught.
 - **Stage 4 listening:** `tests/test_listening.py` (28 tests; suite total 170): play-log append/compaction/
   corrupt lines, `ago`, resume rules (min length, first 30 s, last minute), resume store bounds, M3U
   round-trip and plain lists, history logging/listing/replay/clear, recent-play radio skip, resume
@@ -122,6 +135,7 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stderr files. `FakeMpvServer` gained a `delay` knob, and the suite runs clean with `-W error::ResourceWarning`.
 
 ### Docs
+- README: `tokens [budget …]`; `dj_recent` and `token_budget` config keys; a note on what the DJ sees.
 - README: `hist`, `dedupe`, new `pl` subcommands and radio size in Commands; `radio_size`,
   `radio_skip_recent`, `resume_min` in Config; history/resume files in Notes. CONTRIBUTING: new modules and
   test file. (A blocklist was considered for Stage 4 and dropped.)

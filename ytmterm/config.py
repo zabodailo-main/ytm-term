@@ -19,6 +19,8 @@ DEFAULTS: dict[str, Any] = {
     "radio_size": 18,  # tracks per radio build (5-100); `radio N ...` overrides once
     "radio_skip_recent": 100,  # radio/up-next skip tracks among the last N plays (0 = this session only)
     "resume_min": 20,  # remember the position in items at least this many minutes long (0 = off)
+    "dj_recent": 10,  # recent plays listed in DJ chat/up-next/radio prompts (0 = off; ~15 tokens each)
+    "token_budget": 0,  # per-session DJ token budget: warn at 80%/100%, then pause automatic calls (0 = off)
     "auto_clean": True,  # delete temporary agy conversation after saving transcript locally
     "ytm_ctl": "",  # optional legacy helper path; "" = built-in search/play
     "mpv": "",  # "" = auto (PATH, common dirs, then Flatpak io.mpv.Mpv on Linux) | path | "flatpak"
@@ -42,6 +44,8 @@ CONFIG_SCHEMA: dict[str, tuple[str, Callable[[Any], bool]]] = {
     "radio_size": ("an integer 5-100", lambda v: isinstance(v, int) and not isinstance(v, bool) and 5 <= v <= 100),
     "radio_skip_recent": ("an integer >= 0", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0),
     "resume_min": ("a number of minutes >= 0", lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0),
+    "dj_recent": ("an integer 0-50", lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 50),
+    "token_budget": ("an integer >= 0", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0),
     "auto_clean": ("true or false", lambda v: isinstance(v, bool)),
     "ytm_ctl": ("a path string", lambda v: isinstance(v, str)),
     "mpv": ('a path string or "flatpak"', lambda v: isinstance(v, str)),

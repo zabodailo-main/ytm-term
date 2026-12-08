@@ -78,6 +78,8 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         self.played_vids: set[str] = set()
         self.tok_total = 0
         self.tok_calls = 0
+        self.tok_warned = 0  # highest budget threshold (%) already announced
+        self.skipped: set[tuple[str, Any]] = set()  # (url, chapter) skipped within 30 s this session
         self.dj_log: list[dict[str, Any]] = []
         self.url_meta: dict[str, dict[str, str]] = {}
         self.url_chapters: dict[str, dict[str, Any]] = {}
@@ -355,7 +357,7 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         if new_track and self.opt_queued_idx is not None and props.get("playlist-pos") == self.opt_queued_idx:
             self.reset_continuation()  # we just rolled into the continuation item
         if self.cfg["session"]:
-            self.request_card(props)
+            self.request_card(props, auto=True)
         if self._continue_mode():
             self.check_continuation(props, vq=vq)
 
@@ -635,7 +637,7 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
             else:
                 self.set_model(arg)
         elif cmd == "tokens":
-            emit(dim(f"{self.tok_calls} DJ calls · {self.tok_total:,} tokens this session"))
+            self.handle_tokens(arg)
         elif cmd in ("log", "logs"):
             self.show_log("list" if cmd == "logs" and not arg else arg)
         elif cmd == "opt" and arg.isdigit():

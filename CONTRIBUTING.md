@@ -41,7 +41,7 @@
 | `ytmterm/youtube.py`, `player.py` | yt-dlp search and ranking; mpv launch/replace |
 | `ytmterm/doctor.py`, `cli.py` | `--doctor`; argument parsing, `--helper`, `main()` |
 | `ytmterm/app/__init__.py` | `App`: event loop, input, status, `dispatch` |
-| `ytmterm/app/{repl,playback,playqueue,playlists,dj,radio,listening}.py` | `App` mixins, one area each (`listening`: history, resume, dedupe) |
+| `ytmterm/app/{repl,playback,playqueue,playlists,dj,radio,listening}.py` | `App` mixins, one area each (`listening`: history, resume, dedupe, DJ `[RECENT]` context; `dj`: DJ calls and token budget) |
 
 Rules for the package:
 
@@ -83,6 +83,7 @@ macOS and Linux regardless of what is installed.
 | `tests/test_portability.py` | `find_bin`, Flatpak mpv, socket precedence, `mpv_argv`, built-in `--helper search\|play` (fake yt-dlp / fake mpv IPC), `ytm-ctl` legacy mode, no-`agy` mode, `--doctor`, `install.sh` |
 | `tests/test_layout.py` | Launcher via symlink, per-module standalone import, no duplicate `App`/mixin methods, read-only `yt` view |
 | `tests/test_listening.py` | Play history, resume points, `dedupe`, `pl show\|rename\|import\|export`, M3U, radio size, new config keys |
+| `tests/test_companion.py` | History-aware DJ prompts (`[RECENT]`, skips), token budget, `tokens` command |
 | `tests/fixtures/*_v1.json` | Synthetic examples of current on-disk formats |
 
 ### Writing tests

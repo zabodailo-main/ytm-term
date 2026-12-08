@@ -68,7 +68,7 @@ If something is already playing (for example, started by the agent skill), `ytm-
 | `web on\|off` | allow `search_web` fact checks (agent `ytm-dj` vs `ytm-dj-noweb`) |
 | `autoclean on\|off` | auto-delete temporary `agy -p` conversations after saving transcript locally (default `on`) |
 | `models` · `model` | list numbered `agy` models (lightest first), then type a number or `model <N\|id>` |
-| `tokens` | show session token usage |
+| `tokens [budget N\|Nk\|off]` | show session token usage; set a session budget (warns at 80%/100%, then pauses automatic DJ calls) |
 | `log [N\|all\|list\|hist\|clean\|id]` | show full `agy` session transcript (or clean leftover `agy` IDs) |
 
 Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
@@ -91,13 +91,21 @@ Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
 { "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "auto_clean": true,
   "history_turns": 4, "debounce": 1.2, "print_timeout": "120s", "ipc_timeout": 1.0,
   "mpv": "", "ytdlp": "", "agy": "", "socket": "", "ytm_ctl": "",
-  "radio_size": 18, "radio_skip_recent": 100, "resume_min": 20 }
+  "radio_size": 18, "radio_skip_recent": 100, "resume_min": 20, "dj_recent": 10, "token_budget": 0 }
 ```
 
 Listening keys:
 - `radio_size`: default number of radio tracks (5–100); `radio N` overrides it once.
 - `radio_skip_recent`: radio and up-next skip videos from this many recent plays (`0` = this session only).
 - `resume_min`: media at least this many minutes long resumes where you left it (`0` = off).
+
+DJ keys:
+- `dj_recent`: how many recent plays (0–50) the DJ sees in chat, DJ up-next and `radio dj` prompts, so it
+  avoids repeats; tracks you skipped with `n` within 30 s are marked as skipped. About 15 tokens per line;
+  `0` turns it off. Session Mode cards don't include it.
+- `token_budget`: per-session DJ token budget (`0` = off; `tokens budget 50k` sets it until you quit). You get a
+  warning at 80% and 100%. Over budget, automatic calls (Session Mode cards, DJ up-next) are skipped and
+  requests you type still run.
 
 Tool and socket keys are empty (auto-detect) by default:
 - `mpv`, `ytdlp`, `agy`: a path or command name. If the configured path does not exist, the normal search is used.

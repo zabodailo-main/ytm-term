@@ -29,7 +29,7 @@ HELP = f"""{bold('Playback (local, 0 tokens)')}
   web on|off         allow the DJ to verify facts with search_web
   autoclean on|off   auto-delete agy -p conversations after saving transcript locally
   models | model [N|id]  list numbered models to pick from, or switch directly
-  tokens             show token usage
+  tokens [budget N|off]  show token usage / set a session budget (e.g. 'tokens budget 50k')
   log [N|all|list|hist|clean|id]  full agy session log (Ctrl+O style) or clean leftover IDs
   {bold('App')}
   ? | <cmd> ? | Tab  show available commands/options | autocomplete commands & args
@@ -77,7 +77,7 @@ CMD_SPEC: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "models": ("models", "list available agy models", ()),
     "model": ("model [<N|id>|list]", "show or switch agy model", ("list",)),
     "log": ("log [N|all|list|hist|clean|id]", "inspect saved DJ transcripts", ("list", "all", "hist", "clean")),
-    "tokens": ("tokens", "show session DJ call & token count", ()),
+    "tokens": ("tokens [budget <N|Nk|off>]", "show session DJ token usage / set a session budget", ("budget",)),
     "help": ("help", "show full command reference", ()),
     "quit": ("quit", "exit ytm-term (music keeps playing)", ()),
     "quit!": ("quit!", "exit ytm-term and stop music", ()),

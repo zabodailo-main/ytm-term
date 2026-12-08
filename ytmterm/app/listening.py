@@ -10,6 +10,8 @@ from ..plays import ago, append_play, is_repeat, save_resume, update_resume
 from ..term import bold, cyan, dim, emit, green
 from ..text import fmt_time, is_urlish, short, video_id
 
+SKIP_SEC = 30  # a track left within this many seconds counts as skipped
+
 
 class ListeningMixin:
     """Play history (`hist`), resume points for long media, and `dedupe`."""
@@ -42,6 +44,35 @@ class ListeningMixin:
         n = int(self.cfg.get("radio_skip_recent", 100))
         recent = {video_id(r.get("url")) for r in self.plays[-n:]} if n > 0 else set()
         return {v for v in set(self.played_vids) | recent if v}
+
+    def _note_skip(self) -> None:
+        """Called before `n`: if the current track started < 30 s ago, remember it as skipped (session only)."""
+        if not self.plays:
+            return
+        last = self.plays[-1]
+        if time.time() - float(last.get("ts") or 0) < SKIP_SEC:
+            self.skipped.add((last.get("url"), last.get("ch")))
+
+    def _recent_block(self) -> str:
+        """`[RECENT]` prompt section: the last `dj_recent` distinct plays, newest first ('' when off/empty)."""
+        n = int(self.cfg.get("dj_recent", 10))
+        if n <= 0:
+            return ""
+        lines: list[str] = []
+        seen: set[str] = set()
+        for r in reversed(self.plays):
+            title = str(r.get("title") or "")
+            if not title or title in seen:
+                continue
+            seen.add(title)
+            mark = " (skipped)" if (r.get("url"), r.get("ch")) in self.skipped else ""
+            lines.append(f"- {short(title, 70)}{mark}")
+            if len(lines) >= n:
+                break
+        if not lines:
+            return ""
+        return ("\n[RECENT] last plays, newest first; avoid repeating them unless asked; "
+                "(skipped) = user skipped it within 30 s, steer away from that style\n" + "\n".join(lines))
 
     def show_history(self, arg: str = "") -> None:
         s = arg.strip().lower()

@@ -508,6 +508,8 @@ class QueueMixin:
             else:
                 emit(dim("at end of queue" if delta > 0 else "at start of queue"))
                 return
+        if delta > 0:
+            self._note_skip()
         if vq[target_idx]["pos"] != p.get("playlist-pos"):
             self._save_resume_point(p)
         self._jump_to_vitem(vq[target_idx])

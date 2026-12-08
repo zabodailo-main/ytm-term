@@ -145,10 +145,10 @@ class RadioMixin:
             hint = ("The queue is a playlist of tracks; suggest individual tracks matching its vibe/era ('Artist - Track Title'). "
                     "Option 1 = strongest, most natural next track. "
                     "Options 2-4 = distinct alternatives (same artist, peer artist from the queue's scene, complementary shift).")
-        prompt = self.player_block(p) + (
+        prompt = self.player_block(p) + self._recent_block() + (
             "\n[TASK]\nPlayback is nearing the end of the queue. Suggest what to play next: exactly 4 lines of\n"
             ">> option <precise YouTube query> -- <short reason>\n"
-            f"{hint} Do NOT repeat songs already in queue. No other text, no search_web.")
+            f"{hint} Do NOT repeat songs already in queue or in [RECENT]. No other text, no search_web.")
 
         def on_text(resp: str) -> None:
             self.options, self.opt_urls, self.opt_choice = [], {}, 0
@@ -162,7 +162,7 @@ class RadioMixin:
                 return
             self._finish_shortlist("dj")
 
-        self.run_agy("shortlist", prompt, on_text, "preparing up-next options")
+        self.run_agy("shortlist", prompt, on_text, "preparing up-next options", auto=True)
 
     def show_options(self) -> None:
         self.pick_mode = "options"
@@ -414,11 +414,11 @@ class RadioMixin:
         replace = query is not None
         p_block = self.player_block() if self.mpv.ensure() else "[PLAYER]\nstate: stopped"
         topic = f"user request: {query}" if query else "based on the current track and queue vibe/era"
-        prompt = p_block + (
+        prompt = p_block + self._recent_block() + (
             f"\n[TASK]\nBuild a radio playlist of {target_count} tracks ({topic}). "
             f"Output ONLY {target_count} lines of:\n"
             ">> radio_track <Artist - Track Title>\n"
-            "Mix closely related artists, deep cuts, and natural transitions; avoid repeating anything already in [PLAYER] queue. "
+            "Mix closely related artists, deep cuts, and natural transitions; avoid repeating anything already in [PLAYER] queue or [RECENT]. "
             "No other text, no search_web.")
 
         def on_resp(resp: str) -> None:

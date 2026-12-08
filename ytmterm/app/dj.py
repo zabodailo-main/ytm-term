@@ -137,11 +137,68 @@ class DjMixin:
 
         self._fetch_models(apply)
 
+    # ── token budget ──────────────────────────────────────────────────────────
+    def _budget(self) -> int:
+        return int(self.cfg.get("token_budget") or 0)
+
+    def handle_tokens(self, arg: str = "") -> None:
+        """`tokens` shows usage; `tokens budget N|off` sets the session budget (not saved to config)."""
+        words = arg.lower().split()
+        if words and words[0] == "budget" and len(words) == 2:
+            val = words[1].replace(",", "").replace("_", "")
+            mult = 1000 if val.endswith("k") else 1
+            val = val[:-1] if val.endswith("k") else val
+            if val in ("off", "0"):
+                self.cfg["token_budget"] = 0
+            elif val.isdigit():
+                self.cfg["token_budget"] = int(val) * mult
+            else:
+                emit(dim("usage: tokens [budget <N|Nk|off>]"))
+                return
+            self.tok_warned = 0
+            self._budget_check(announce_ok=False)
+        elif words:
+            emit(dim("usage: tokens [budget <N|Nk|off>]"))
+            return
+        budget = self._budget()
+        line = f"{self.tok_calls} DJ calls · {self.tok_total:,} tokens this session"
+        if budget:
+            line += f" · budget {budget:,} ({self.tok_total * 100 // budget}%)"
+            if self.tok_total >= budget:
+                line += " — automatic DJ calls paused"
+        emit(dim(line))
+
+    def _budget_check(self, announce_ok: bool = True) -> None:
+        """Warn once when the session crosses 80% and 100% of `token_budget`."""
+        budget = self._budget()
+        if not budget:
+            return
+        pct = self.tok_total * 100 // budget
+        level = 100 if pct >= 100 else (80 if pct >= 80 else 0)
+        if level > self.tok_warned:
+            self.tok_warned = level
+            if level == 100:
+                emit(yellow(f"⚠ token budget reached: {self.tok_total:,}/{budget:,} — automatic DJ calls "
+                            "(session cards, DJ up-next) paused; explicit requests still run "
+                            "('tokens budget <N|off>' to change)"))
+            else:
+                emit(yellow(f"⚠ {pct}% of token budget used ({self.tok_total:,}/{budget:,})"))
+
+    def _over_budget(self) -> bool:
+        budget = self._budget()
+        return bool(budget) and self.tok_total >= budget
+
     def run_agy(self, kind: str, prompt: str, on_text: Callable[[str], None], note: str,
-                _retried_model: bool = False) -> None:
+                _retried_model: bool = False, auto: bool = False) -> None:
+        """Run one DJ request; `auto` marks calls the user didn't ask for (skipped once over budget)."""
         if self._agy_bin() is None:
             self._no_agy()
             return
+        if auto and self._over_budget():
+            emit(dim(f"(token budget reached — skipped automatic {kind}; 'tokens' for details)"))
+            return
+        if not auto and self._over_budget():
+            emit(yellow(f"⚠ over token budget ({self.tok_total:,}/{self._budget():,}) — running anyway"))
         for j in [j for j in self.jobs if j.kind == kind]:  # latest request of a kind wins
             j.kill()
             self.jobs.remove(j)
@@ -163,6 +220,7 @@ class DjMixin:
             dur = float(res.get("duration_seconds") or 0)
             self.tok_total += tok
             self.tok_calls += 1
+            self._budget_check()
             steps = self._snapshot_transcript(cid)
             if res.get("status") != "SUCCESS":
                 if self.cfg.get("auto_clean") and cid:
@@ -174,7 +232,7 @@ class DjMixin:
                     def fallback(models: list[tuple[str, str]]) -> None:
                         self.cfg["model"] = models[0][0]
                         emit(yellow(f"model '{old_m}' unavailable — switched to {models[0][0]}"))
-                        self.run_agy(kind, prompt, on_text, note, _retried_model=True)
+                        self.run_agy(kind, prompt, on_text, note, _retried_model=True, auto=auto)
 
                     self._fetch_models(fallback)
                     return
@@ -441,7 +499,8 @@ class DjMixin:
         if not text:
             return
         hist = "\n".join(f"user: {short(u, 300)}\ndj: {short(d, 300)}" for u, d in self.history)
-        prompt = self.player_block(include_chapters=True) + (f"\n[HISTORY]\n{hist}" if hist else "") + f"\n[USER]\n{text}"
+        prompt = (self.player_block(include_chapters=True) + self._recent_block()
+                  + (f"\n[HISTORY]\n{hist}" if hist else "") + f"\n[USER]\n{text}")
 
         def on_text(resp: str) -> None:
             said, ran = self.render_dj(resp)
@@ -493,7 +552,7 @@ class DjMixin:
             return f"{base}_ch{ch}", f"{url}#chapter={ch}"
         return f"{base}_card", f"{url}#card"
 
-    def request_card(self, p: dict[str, Any], force: bool = False, refresh: bool = False) -> None:
+    def request_card(self, p: dict[str, Any], force: bool = False, refresh: bool = False, auto: bool = False) -> None:
         keys = self.card_key(p)
         if not keys:
             return
@@ -530,7 +589,7 @@ class DjMixin:
                 notes_write(key, resp, label)
                 self.print_card(resp)
 
-        self.run_agy("card", prompt, on_text, f"liner notes for {short(ch_title or title, 50)}")
+        self.run_agy("card", prompt, on_text, f"liner notes for {short(ch_title or title, 50)}", auto=auto)
 
     def print_card(self, text: str, cached_hit: bool = False) -> None:
         out = [dim("┌─ liner notes" + (" (cached)" if cached_hit else ""))]
