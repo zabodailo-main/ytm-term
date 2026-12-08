@@ -1,0 +1,13 @@
+{
+  "aaaaaaaaaaa": {"ts": 1796658711.47, "meta": {"title": "Song A", "duration": "3:20", "author": "Artist A"}, "probed": true},
+  "bbbbbbbbbbb": {"ts": 1796658700.0, "meta": {"title": "Album B (Full Album)", "duration": "6:40"},
+                  "chapters": {"virtual": false, "items": [
+                    {"time": 0.0, "title": "Track 1", "duration": "1:40"},
+                    {"time": 100.0, "title": "Track 2", "duration": "2:30"},
+                    {"time": 250.0, "title": "Track 3", "duration": "2:30"}]},
+                  "probed": true},
+  "eeeeeeeeeee": {"ts": 1796658600.0, "chapters": {"virtual": true, "items": [
+                    {"time": 0.0, "title": "First", "duration": "10:00"},
+                    {"time": 600.0, "title": "Second", "duration": "10:00"}]}},
+  "/music/local.mp3": {"meta": {"title": "Local"}}
+}

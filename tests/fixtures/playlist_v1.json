@@ -1,0 +1,19 @@
+{
+  "name": "Fixture Mix",
+  "updated_at": "2026-12-01 10:00:00",
+  "shuffled": true,
+  "tracks_count": 3,
+  "sources": [
+    {"url": "https://www.youtube.com/watch?v=aaaaaaaaaaa", "meta_key": "aaaaaaaaaaa", "title": "Song A",
+     "duration": "3:20", "author": "Artist A", "chapters": null, "probed": true},
+    {"url": "https://www.youtube.com/watch?v=bbbbbbbbbbb", "meta_key": "bbbbbbbbbbb", "title": "Album B (Full Album)",
+     "duration": "6:40", "author": "",
+     "chapters": {"virtual": false, "items": [
+       {"time": 0.0, "title": "Track 1", "duration": "1:40"},
+       {"time": 100.0, "title": "Track 2", "duration": "2:30"},
+       {"time": 250.0, "title": "Track 3", "duration": "2:30"}]},
+     "probed": true}
+  ],
+  "removed_items": [[1, 1]],
+  "queue_order": [[1, 2], [0, null], [1, 0]]
+}

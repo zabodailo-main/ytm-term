@@ -11,6 +11,7 @@ mpv decoding audio). Activity happens only on track/chapter changes or user inpu
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
 import textwrap
 import threading
@@ -57,7 +59,7 @@ SOCKET_PATH = os.environ.get("YTM_MPV_SOCKET", "/tmp/ytm-mpv.sock")  # same sock
 ACTIVE_QUEUE_PATH = HOME / ".config" / "ytm-term" / (
     "active_queue.json" if SOCKET_PATH == "/tmp/ytm-mpv.sock" else f"active_queue_{Path(SOCKET_PATH).stem}.json"
 )
-AGY_ERR = Path("/tmp/ytm-term-agy.err")
+AGY_ERR_DIR = Path(tempfile.gettempdir())  # per-run `ytm-term-agy-*.err` files live here
 
 DEFAULTS: dict[str, Any] = {
     "model": "gemini-4-hydrogen-low",
@@ -72,7 +74,111 @@ DEFAULTS: dict[str, Any] = {
     "history_turns": 4,
     "debounce": 1.2,
     "print_timeout": "120s",
+    "ipc_timeout": 1.0,  # seconds to wait for mpv replies before giving up (connection is kept)
 }
+
+# Accepted values per config key: a tuple of types, or a predicate for enum-like keys.
+CONFIG_SCHEMA: dict[str, tuple[str, Callable[[Any], bool]]] = {
+    "model": ("a string", lambda v: isinstance(v, str) and bool(v.strip())),
+    "web": ("true or false", lambda v: isinstance(v, bool)),
+    "session": ("true or false", lambda v: isinstance(v, bool)),
+    "auto_continue": ('"yt", "dj" or false',
+                      lambda v: v is False or v is True or (isinstance(v, str) and v.lower() in ("yt", "dj", "off"))),
+    "radio": ('"yt" or "dj"', lambda v: isinstance(v, str) and v.lower() in ("yt", "dj")),
+    "auto_clean": ("true or false", lambda v: isinstance(v, bool)),
+    "ytm_ctl": ("a path string", lambda v: isinstance(v, str)),
+    "ytdlp": ("a path string", lambda v: isinstance(v, str)),
+    "agy": ("a path string", lambda v: isinstance(v, str)),
+    "history_turns": ("an integer >= 0", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0),
+    "debounce": ("a number >= 0", lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0),
+    "print_timeout": ('a duration string like "120s"', lambda v: isinstance(v, str) and bool(v.strip())),
+    "ipc_timeout": ("a number > 0", lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0),
+}
+
+
+def load_config(path: Path) -> tuple[dict[str, Any], list[str]]:
+    """Merge the user config over DEFAULTS; return (config, warnings). Bad values keep their default."""
+    cfg = dict(DEFAULTS)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return cfg, []
+    except OSError as exc:
+        return cfg, [f"config: cannot read {path}: {exc.strerror or exc} — using defaults"]
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        where = f" (line {exc.lineno}, col {exc.colno})" if isinstance(exc, json.JSONDecodeError) else ""
+        msg = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+        return cfg, [f"config: invalid JSON in {path}{where}: {msg} — using defaults"]
+    if not isinstance(raw, dict):
+        return cfg, [f"config: {path} must contain a JSON object — using defaults"]
+    warnings: list[str] = []
+    for key, val in raw.items():
+        if key not in CONFIG_SCHEMA:
+            close = difflib.get_close_matches(str(key), list(CONFIG_SCHEMA), n=1)
+            hint = f" (did you mean '{close[0]}'?)" if close else ""
+            warnings.append(f"config: unknown key '{key}'{hint} — ignored")
+            continue
+        expected, ok = CONFIG_SCHEMA[key]
+        if not ok(val):
+            warnings.append(f"config: '{key}' should be {expected}, got {json.dumps(val)} — using default "
+                            f"{json.dumps(DEFAULTS[key])}")
+            continue
+        cfg[key] = val
+    return cfg, warnings
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write `text` to `path` via a temp file + os.replace so readers never see a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def run_tool(argv: list[str], timeout: float) -> tuple[str, str | None]:
+    """Run a helper binary; return (stdout, error). `error` names the failure class, else None.
+
+    A non-zero exit that still produced stdout counts as success (yt-dlp --ignore-errors does this).
+    """
+    name = os.path.basename(argv[0]) if argv else "?"
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        return "", f"{name} not found (install it or set its path in {CONFIG_PATH})"
+    except PermissionError:
+        return "", f"{name} is not executable"
+    except subprocess.TimeoutExpired:
+        return "", f"{name} timed out after {timeout:g}s"
+    except OSError as exc:
+        return "", f"{name} failed to start: {exc}"
+    if proc.returncode != 0 and not proc.stdout.strip():
+        tail = (proc.stderr or "").strip().splitlines()
+        return proc.stdout, f"{name} exited {proc.returncode}" + (f": {tail[-1][:160]}" if tail else "")
+    return proc.stdout, None
+
+
+def search_outcome(rc: int, out: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Classify `ytm-ctl search` output: (results, error). Empty results + no error means "no results"."""
+    lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+    if rc != 0:
+        return [], (lines[-1][:200] if lines else f"search exited {rc}")
+    res = App._parse_json(out)
+    if res is None:
+        return [], (f"unexpected search output: {lines[-1][:120]}" if lines else None)
+    if not isinstance(res, list):
+        return [], "unexpected search output (not a result list)"
+    return [r for r in res if isinstance(r, dict) and r.get("url")], None
 
 # ───────────────────────────── terminal output ──────────────────────────────
 
@@ -253,7 +359,7 @@ def notes_write(key: str, notes: str, label: str) -> None:
     try:
         NOTES_DIR.mkdir(parents=True, exist_ok=True)
         payload = {"key": label, "updated_at": datetime.now(timezone.utc).isoformat(), "notes": notes.strip()}
-        (NOTES_DIR / f"{key}.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_text(NOTES_DIR / f"{key}.json", json.dumps(payload, indent=2))
     except OSError:
         pass
 
@@ -281,8 +387,9 @@ class Mpv:
                     "loop-file", "loop-playlist",
                     "playlist-pos", "playlist-count", "chapter", "chapters", "chapter-metadata/title", "path")
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, timeout: float = 1.0) -> None:
         self.path = path
+        self.timeout = timeout  # per request batch; a slow mpv yields partial results, not a disconnect
         self.sock: socket.socket | None = None
         self.buf = b""
         self.rid = 1000
@@ -295,9 +402,13 @@ class Mpv:
             return False
         try:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError:
+            return False
+        try:
             s.settimeout(1.0)
             s.connect(self.path)
         except OSError:
+            s.close()  # stale socket file (mpv gone): don't leak the fd
             return False
         self.sock, self.buf = s, b""
         try:
@@ -356,7 +467,7 @@ class Mpv:
                 self.events.append(msg)
 
     # requests ---------------------------------------------------------------
-    def request_many(self, cmds: list[list[Any]], timeout: float = 2.0) -> list[dict[str, Any] | None]:
+    def request_many(self, cmds: list[list[Any]], timeout: float | None = None) -> list[dict[str, Any] | None]:
         if not self.ensure():
             return [None] * len(cmds)
         ids = []
@@ -369,7 +480,7 @@ class Mpv:
             assert self.sock is not None
             self.sock.sendall(payload.encode())
             results: dict[int, dict[str, Any]] = {}
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
             while len(results) < len(ids):
                 for msg in self._lines():
                     rid = msg.get("request_id")
@@ -383,7 +494,10 @@ class Mpv:
                 if rem <= 0:
                     break
                 self.sock.settimeout(rem)
-                chunk = self.sock.recv(65536)
+                try:
+                    chunk = self.sock.recv(65536)
+                except socket.timeout:
+                    break  # mpv is slow, not gone: late replies are dropped by request_id later
                 if not chunk:
                     self._dead()
                     break
@@ -416,11 +530,21 @@ class Job:
         self.on_done = on_done
         self.out = bytearray()
         self.started = time.monotonic()
-        stderr: Any = subprocess.STDOUT if merge_stderr else open(AGY_ERR, "wb")
-        self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
-                                     cwd=cwd, start_new_session=True)
+        self.err_path: Path | None = None  # per-run stderr file when not merged (concurrent runs never collide)
+        stderr: Any = subprocess.STDOUT
         if not merge_stderr:
-            stderr.close()
+            fd, err_name = tempfile.mkstemp(prefix=f"ytm-term-{kind}-", suffix=".err", dir=str(AGY_ERR_DIR))
+            self.err_path = Path(err_name)
+            stderr = os.fdopen(fd, "wb")
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
+                                         cwd=cwd, start_new_session=True)
+        except BaseException:
+            self.discard_err()
+            raise
+        finally:
+            if not merge_stderr:
+                stderr.close()
         assert self.proc.stdout is not None
         self.fd = self.proc.stdout.fileno()
 
@@ -444,7 +568,25 @@ class Job:
             except OSError:
                 pass
 
+    def read_err(self, limit: int = 300) -> str:
+        """Tail of this run's stderr file (empty if merged or unreadable)."""
+        if self.err_path is None:
+            return ""
+        try:
+            return self.err_path.read_text(errors="replace").strip()[-limit:]
+        except OSError:
+            return ""
+
+    def discard_err(self) -> None:
+        if self.err_path is not None:
+            try:
+                self.err_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.err_path = None
+
     def kill(self) -> None:
+        self.discard_err()
         try:
             os.killpg(self.proc.pid, signal.SIGTERM)
         except OSError:
@@ -543,13 +685,11 @@ CMD_NEEDS_ARG: set[str] = {
 
 
 class App:
+    STATUS_FALLBACK = 0.4  # seconds to wait for playback-restart before printing status after a seek
+
     def __init__(self) -> None:
-        self.cfg = dict(DEFAULTS)
-        try:
-            self.cfg.update(json.loads(CONFIG_PATH.read_text()))
-        except (OSError, ValueError):
-            pass
-        self.mpv = Mpv(SOCKET_PATH)
+        self.cfg, self.cfg_warnings = load_config(CONFIG_PATH)
+        self.mpv = Mpv(SOCKET_PATH, timeout=float(self.cfg["ipc_timeout"]))
         self.jobs: list[Job] = []
         self.inq: queue.Queue[str | None] = queue.Queue()
         self.cbq: queue.Queue[Callable[[], None]] = queue.Queue()
@@ -598,6 +738,8 @@ class App:
         self.after_play: list[str] = []
         self.after_play_fn: Callable[[], None] | None = None
         self.url_ts: dict[str, float] = {}
+        self.status_due: float | None = None  # deferred status line after a seek
+        self.probe_failed: set[str] = set()  # probed this session but failed; not persisted as probed
         self.saved_playlists: list[dict[str, Any]] = []
         self._comp_queue: list[tuple[int, str]] = []
         self._comp_chapters: list[tuple[int, str]] = []
@@ -652,8 +794,7 @@ class App:
         except (OSError, ValueError):
             pass
         try:
-            TIP_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
-            TIP_INDEX_PATH.write_text(str(idx), encoding="utf-8")
+            atomic_write_text(TIP_INDEX_PATH, str(idx))
         except OSError:
             pass
         return tips[idx]
@@ -671,6 +812,8 @@ class App:
         print(ruler)
         print(dim(tip_body))
         print(ruler)
+        for warning in self.cfg_warnings:
+            print(yellow(f"⚠ {warning}"))
         if self.mpv.connect():
             self._restore_active_queue()
             self._sync_queue()
@@ -681,7 +824,7 @@ class App:
                 fds: list[Any] = [self.wake_r] + [j.fd for j in self.jobs]
                 if self.mpv.sock is not None:
                     fds.append(self.mpv.sock)
-                deadlines = [d for d in (self.deadline, self.vtrack_deadline) if d is not None]
+                deadlines = [d for d in (self.deadline, self.vtrack_deadline, self.status_due) if d is not None]
                 timeout = None if not deadlines else max(0.0, min(deadlines) - time.monotonic())
                 try:
                     ready, _, _ = select.select(fds, [], [], timeout)
@@ -714,6 +857,9 @@ class App:
                 if self.vtrack_deadline is not None and time.monotonic() >= self.vtrack_deadline:
                     self.vtrack_deadline = None
                     self.safe(self._on_vtrack_boundary)
+                if self.status_due is not None and time.monotonic() >= self.status_due:
+                    self.status_due = None
+                    self.safe(self.show_status)
         finally:
             for job in self.jobs:
                 if job.kind == "clean":
@@ -995,6 +1141,11 @@ class App:
             elif ev == "seek":
                 self._arm_vtrack_timer()
                 continue
+            elif ev == "playback-restart":
+                if self.status_due is not None:
+                    self.status_due = None
+                    self.show_status()
+                continue
             elif ev == "property-change":
                 name, val = msg.get("name"), msg.get("data")
                 if name not in self.init_seen:  # initial snapshot after observe_property
@@ -1133,8 +1284,11 @@ class App:
 
         def ctl(*a: Any, status: bool = True) -> None:
             if need() and mpv.cmd(*a) and status:
-                time.sleep(0.12)
-                self.show_status()
+                if a and a[0] == "seek":
+                    # time-pos settles only after mpv's playback-restart event; don't block the loop
+                    self.status_due = time.monotonic() + self.STATUS_FALLBACK
+                else:
+                    self.show_status()  # set/cycle are applied before mpv replies
 
         if cmd.isdigit() and not arg and not from_dj:
             i = int(cmd) - 1
@@ -1447,15 +1601,20 @@ class App:
         s_argv = [sys.executable, self.ytm_ctl(), "search", "-n", count] + (["-c"] if chapters else []) + [target]
 
         def search_done(rc: int, out: str) -> None:
-            res = self._parse_json(out)
-            if rc != 0 or not res:
+            res, err = search_outcome(rc, out)
+            if err:
+                self.loading = False
+                self.after_play.clear()
+                emit(red(f"search failed: {err}"))
+                return
+            if not res:
                 self.loading = False
                 self.after_play.clear()
                 if allow_dj_fallback and len(target.split()) >= 4:
                     emit(dim(f"… no YouTube match → routing to dj ({self.cfg['model']})"))
                     self.ask(f"{'album' if chapters else 'play'} {target}")
                     return
-                emit(red(out.strip().splitlines()[-1] if out.strip() else f"no results for {target}"))
+                emit(red(f"no results for {target}"))
                 return
             self._remember_results(res)
             launch_urls([r["url"] for r in res if r.get("url")])
@@ -1477,8 +1636,11 @@ class App:
         emit(dim(f"… youtube add search → {short(target, 60)}"))
 
         def done(rc: int, out: str) -> None:
-            res = self._parse_json(out)
-            if rc != 0 or not res:
+            res, err = search_outcome(rc, out)
+            if err:
+                emit(red(f"search failed: {err}"))
+                return
+            if not res:
                 emit(red(f"no result for {target}"))
                 return
             self._remember_results(res)
@@ -1495,8 +1657,11 @@ class App:
         emit(dim(f"… youtube search → {short(query, 60)}"))
 
         def done(rc: int, out: str) -> None:
-            res = self._parse_json(out)
-            if rc != 0 or not res:
+            res, err = search_outcome(rc, out)
+            if err:
+                emit(red(f"search failed: {err}"))
+                return
+            if not res:
                 emit(red(f"no results for {query}"))
                 return
             self.results = res
@@ -1606,19 +1771,21 @@ class App:
             return "↻ all" if lp in (True, "inf") else f"↻ all×{lp}"
         return None
 
-    def _probe_url(self, url: str) -> tuple[str, dict[str, Any]]:
-        """Fetch title/duration/chapters/description for a queued YouTube URL via yt-dlp -J."""
+    def _probe_url(self, url: str) -> tuple[str, dict[str, Any], str | None]:
+        """Fetch title/duration/chapters/description for a queued YouTube URL via yt-dlp -J.
+
+        Returns (url, data, error); `error` is None on success.
+        """
+        out, err = run_tool([self._ytdlp_bin(), "--no-warnings", "--ignore-errors", "--skip-download", "-J", url], 15)
+        if err:
+            return url, {}, err
         try:
-            out = subprocess.check_output(
-                [self._ytdlp_bin(), "--no-warnings", "--ignore-errors", "--skip-download", "-J", url],
-                text=True, stderr=subprocess.DEVNULL, timeout=15,
-            )
             data = json.loads(out)
-            if isinstance(data, dict):
-                return url, data
-        except Exception:
-            pass
-        return url, {}
+        except ValueError:
+            return url, {}, "yt-dlp returned invalid JSON" if out.strip() else "yt-dlp returned no data"
+        if not isinstance(data, dict):
+            return url, {}, "yt-dlp returned unexpected JSON"
+        return url, data, None
 
     def _active_chapters(self, p: dict[str, Any]) -> tuple[int | None, int, str | None, list[dict[str, Any]], bool]:
         """Return (cur_idx, count, cur_title, items, is_virtual) for native or description chapters."""
@@ -1982,7 +2149,7 @@ class App:
             emit(dim("… " + ", ".join(msg_bits)))
 
         def worker() -> None:
-            deep_res: list[tuple[str, dict[str, Any]]] = []
+            deep_res: list[tuple[str, dict[str, Any], str | None]] = []
             quick_res: list[tuple[str, str | None, str | None]] = []
             with ThreadPoolExecutor(max_workers=4) as pool:
                 if deep:
@@ -1993,7 +2160,16 @@ class App:
             def apply() -> None:
                 for k in keys_in_flight:
                     self.probing_urls.discard(k)
-                for url, data in deep_res:
+                failures = [(url, err) for url, _, err in deep_res if err]
+                for url, err in failures:
+                    self.probe_failed.add(self._meta_key(url))
+                if failures:
+                    emit(yellow(f"⚠ could not inspect {len(failures)} queued item(s): {failures[0][1]}"))
+                for url, data, err in deep_res:
+                    if err:
+                        self.probed_urls.add(self._meta_key(url))  # no retry loop this session
+                        continue
+                    self.probe_failed.discard(self._meta_key(url))
                     cnt = self._apply_probe_data(url, data)
                     if announce_splits and cnt > 1:
                         t = data.get("title") or (self.url_meta.get(self._meta_key(url)) or {}).get("title") or url
@@ -2165,12 +2341,11 @@ class App:
                 rec["meta"] = self.url_meta[k]
             if k in self.url_chapters:
                 rec["chapters"] = self.url_chapters[k]
-            if k in self.probed_urls:
+            if k in self.probed_urls and k not in self.probe_failed:
                 rec["probed"] = True
             out[k] = rec
         try:
-            URL_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            URL_CACHE_PATH.write_text(json.dumps(out))
+            atomic_write_text(URL_CACHE_PATH, json.dumps(out))
         except OSError:
             pass
 
@@ -2199,8 +2374,7 @@ class App:
             "removed_items": [[k[0], k[1]] for k in sorted(self.removed_items, key=lambda x: (x[0], -1 if x[1] is None else x[1]))],
         }
         try:
-            ACTIVE_QUEUE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            ACTIVE_QUEUE_PATH.write_text(json.dumps(data))
+            atomic_write_text(ACTIVE_QUEUE_PATH, json.dumps(data))
         except OSError:
             pass
 
@@ -2378,8 +2552,7 @@ class App:
             "queue_order": order,
         }
         try:
-            PLAYLISTS_DIR.mkdir(parents=True, exist_ok=True)
-            (PLAYLISTS_DIR / f"{slug}.json").write_text(json.dumps(payload, indent=2))
+            atomic_write_text(PLAYLISTS_DIR / f"{slug}.json", json.dumps(payload, indent=2))
             self._save_url_cache()
         except OSError as exc:
             emit(red(f"could not save playlist: {exc}"))
@@ -2662,11 +2835,15 @@ class App:
             self.jobs.remove(j)
         emit(dim(f"… {note}"))
 
+        job: Job | None = None
+
         def done(rc: int, out: str) -> None:
+            err = job.read_err() if job is not None else ""
+            if job is not None:
+                job.discard_err()
             res = self._parse_json(out)
             if not isinstance(res, dict):
-                err = AGY_ERR.read_text(errors="replace").strip()[-300:] if AGY_ERR.exists() else out[-300:]
-                emit(red(f"DJ call failed (rc {rc}): {err}"))
+                emit(red(f"DJ call failed (rc {rc}): {err or out.strip()[-300:] or 'no output'}"))
                 return
             usage = res.get("usage") or {}
             tok = int(usage.get("total_tokens") or 0)
@@ -2699,7 +2876,12 @@ class App:
             cid_tag = f" · id {cid[:8]}" if cid else ""
             emit(dim(f"   · {tok / 1000:.1f}k tok · {dur:.1f}s · session {self.tok_total / 1000:.1f}k{cid_tag}"))
 
-        self.jobs.append(Job(kind, self.agy_argv(prompt), done, cwd=str(APP_DIR), merge_stderr=False))
+        try:
+            job = Job(kind, self.agy_argv(prompt), done, cwd=str(APP_DIR), merge_stderr=False)
+        except FileNotFoundError:
+            emit(red(f"DJ unavailable: agy not found at {self.cfg['agy']} (set 'agy' in {CONFIG_PATH})"))
+            return
+        self.jobs.append(job)
 
     @staticmethod
     def _prompt_summary(prompt: str) -> str:
@@ -2749,8 +2931,7 @@ class App:
         src = self._transcript_src(cid)
         if src is not None and src.parent != TRANSCRIPTS_DIR:
             try:
-                TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-                (TRANSCRIPTS_DIR / f"{cid}.jsonl").write_text(src.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+                atomic_write_text(TRANSCRIPTS_DIR / f"{cid}.jsonl", src.read_text(encoding="utf-8", errors="replace"))
                 files = sorted(TRANSCRIPTS_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
                 for old in files[MAX_TRANSCRIPTS:]:
                     old.unlink(missing_ok=True)
@@ -3169,6 +3350,10 @@ class App:
                 if len(opts) >= 4:
                     break
             if not opts:
+                if rc != 0 and not out.strip():
+                    emit(dim(f"… YouTube Mix lookup failed (yt-dlp exit {rc}) — asking the DJ instead"))
+                elif rc != 0:
+                    emit(dim(f"… YouTube Mix lookup failed ({short(out.strip().splitlines()[-1], 80)}) — asking the DJ instead"))
                 self._request_shortlist_dj(p)
                 return
             self.options, self.opt_urls, self.opt_choice = opts, urls, 0
@@ -3338,16 +3523,14 @@ class App:
             return
         self._start_radio_yt(query=query, target_count=target_count)
 
-    def _fetch_rd_mix(self, vid: str, count: int = 25) -> list[dict[str, str]]:
+    def _fetch_rd_mix(self, vid: str, count: int = 25) -> tuple[list[dict[str, str]], str | None]:
+        """Return (tracks, error) for the YouTube Mix of `vid`; error is None on success."""
         mix_url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}"
-        try:
-            out = subprocess.check_output(
-                [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
-                 "--playlist-items", f"1:{count}", "--print", "%(title)s\t%(duration_string)s\t%(url)s", mix_url],
-                text=True, stderr=subprocess.DEVNULL, timeout=20,
-            )
-        except Exception:
-            return []
+        out, err = run_tool(
+            [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
+             "--playlist-items", f"1:{count}", "--print", "%(title)s\t%(duration_string)s\t%(url)s", mix_url], 20)
+        if err:
+            return [], err
         rows: list[dict[str, str]] = []
         for ln in out.splitlines():
             parts = ln.split("\t", 2)
@@ -3356,7 +3539,7 @@ class App:
             title, dur, url = parts[0].strip(), parts[1].strip(), parts[2].strip()
             if url and "/watch?" in url:
                 rows.append({"title": title, "duration": "" if dur in ("", "NA") else dur, "url": url})
-        return rows
+        return rows, None
 
     def _start_radio_yt(self, *, query: str | None, target_count: int) -> None:
         replace = query is not None
@@ -3365,7 +3548,9 @@ class App:
         def build_from_seeds(seeds: list[str], seen: set[str], label: str) -> None:
             def worker() -> None:
                 with ThreadPoolExecutor(max_workers=3) as pool:
-                    batches = list(pool.map(lambda v: self._fetch_rd_mix(v, 25), seeds[:3]))
+                    fetched = list(pool.map(lambda v: self._fetch_rd_mix(v, 25), seeds[:3]))
+                batches = [rows for rows, _ in fetched]
+                errors = [err for _, err in fetched if err]
 
                 def apply() -> None:
                     picked: list[dict[str, str]] = []
@@ -3385,6 +3570,9 @@ class App:
                                 break
                         if len(picked) >= target_count:
                             break
+                    if not picked and errors and len(errors) == len(fetched):
+                        emit(red(f"radio: YouTube mix fetch failed: {errors[0]}"))
+                        return
                     if not picked and query and len(query.split()) >= 3:
                         emit(dim(f"… no YouTube mix for '{short(query, 40)}' — switching to AI radio"))
                         self._start_radio_dj(query=query, target_count=target_count)
@@ -3401,8 +3589,11 @@ class App:
 
         if query:
             def seed_done(rc: int, out: str) -> None:
-                res = self._parse_json(out)
-                if rc != 0 or not res:
+                res, err = search_outcome(rc, out)
+                if err:
+                    emit(red(f"radio: search failed: {err}"))
+                    return
+                if not res:
                     if len(query.split()) >= 3:
                         emit(dim(f"… no YouTube seed for '{short(query, 40)}' — switching to AI radio"))
                         self._start_radio_dj(query=query, target_count=target_count)
@@ -3462,20 +3653,20 @@ class App:
             pl = self.mpv.get("playlist") or [] if (not replace and self.mpv.ensure()) else []
             seen = ({self._meta_key(str(it.get("filename") or "")) for it in pl if it.get("filename")} | set(self.played_vids)) if not replace else set()
 
+            resolve_errors: list[str] = []
+
             def resolve_one(q: str) -> dict[str, str] | None:
-                try:
-                    out = subprocess.check_output(
-                        [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
-                         "--print", "%(title)s\t%(duration_string)s\t%(url)s", f"ytsearch1:{q}"],
-                        text=True, stderr=subprocess.DEVNULL, timeout=12,
-                    )
-                    for ln in out.splitlines():
-                        parts = ln.split("\t", 2)
-                        if len(parts) >= 3 and "/watch?" in parts[2]:
-                            dur = parts[1].strip()
-                            return {"title": parts[0].strip(), "duration": "" if dur in ("", "NA") else dur, "url": parts[2].strip()}
-                except Exception:
-                    pass
+                out, err = run_tool(
+                    [self._ytdlp_bin(), "--flat-playlist", "--no-warnings", "--ignore-errors",
+                     "--print", "%(title)s\t%(duration_string)s\t%(url)s", f"ytsearch1:{q}"], 12)
+                if err:
+                    resolve_errors.append(err)
+                    return None
+                for ln in out.splitlines():
+                    parts = ln.split("\t", 2)
+                    if len(parts) >= 3 and "/watch?" in parts[2]:
+                        dur = parts[1].strip()
+                        return {"title": parts[0].strip(), "duration": "" if dur in ("", "NA") else dur, "url": parts[2].strip()}
                 return None
 
             def worker() -> None:
@@ -3483,6 +3674,9 @@ class App:
                     resolved = list(pool.map(resolve_one, queries[:target_count]))
 
                 def apply() -> None:
+                    if not any(resolved) and resolve_errors:
+                        emit(red(f"radio: could not resolve DJ picks on YouTube: {resolve_errors[0]}"))
+                        return
                     picked: list[dict[str, str]] = []
                     for rec in resolved:
                         if not rec:

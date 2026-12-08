@@ -72,8 +72,16 @@ Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
 ```json
 { "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "auto_clean": true,
   "ytm_ctl": "~/.gemini/config/skills/ytm-music/scripts/ytm-ctl",
-  "agy": "~/.local/bin/agy", "history_turns": 4, "debounce": 1.2, "print_timeout": "120s" }
+  "agy": "~/.local/bin/agy", "history_turns": 4, "debounce": 1.2, "print_timeout": "120s",
+  "ipc_timeout": 1.0 }
 ```
+
+At startup, `ytm-term` prints a `⚠ config:` warning and falls back to the default for:
+- invalid JSON,
+- unknown keys (with a "did you mean" hint),
+- values of the wrong type (for example `"web": "yes"`).
+
+`ipc_timeout` is how many seconds to wait for an mpv reply. If mpv is slow, the command gives up and the connection stays open.
 
 ## Notes
 
@@ -81,3 +89,12 @@ Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
 - Chaptered albums (and long uploads with timestamped descriptions) expand into individual items in `q` while keeping `mpv` on a single gapless stream. `shuffle` mixes across tracks, chapters, and timestamped tracks (`ytm-term` handles transitions over IPC at 0% idle CPU); `unshuffle` restores natural order.
 - Parsed URL titles, chapter/tracklist splits, and active queue state are persisted locally (`~/.config/ytm-term/url_cache.json` and `active_queue.json`), so restarting `ytm-term` restores your flattened and shuffled queue immediately without re-probing. Use `pl` (`save <name>`, `load <name|N>`, `pl add|rm <name|N>`) to save and reload playlists locally at 0 tokens.
 - If another tool restarts `mpv`, `ytm-term` reattaches on your next command. There is no polling.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+The suite is offline, uses only the standard library, and runs in about 1 s. It runs against a fake mpv IPC server and a sandboxed state directory.
+Every change must update [`CHANGELOG.md`](CHANGELOG.md) and add or extend tests. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
