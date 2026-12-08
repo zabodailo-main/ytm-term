@@ -21,18 +21,22 @@
    - Use `tempfile`, `pathlib`, `os.replace` and `shutil.which` instead of shell tools or platform-specific calls.
    - Keep Unix-socket paths short; macOS limits them to about 104 bytes.
    - Fake tools in tests use a `#!{sys.executable}` shebang rather than `/bin/bash` features.
+   - Shell scripts (`install.sh`) are POSIX `sh`, not bash.
+   - Minimum Python is 3.9 (`from __future__ import annotations`; no `match`, no 3.10+ stdlib APIs).
 
 ## Running tests
 
 ```sh
-python3 -m unittest discover -s tests          # whole suite (~3 s)
+python3 -m unittest discover -s tests          # whole suite (~10 s)
 python3 -W error::ResourceWarning -m unittest discover -s tests   # also fail on leaked fds/sockets
 python3 -m unittest discover -s tests -v       # verbose
 python3 -m unittest discover -s tests -p 'test_queue.py'   # one file
 ```
 
 The tests never touch your real `~/.config/ytm-term`, `~/.cache/ytm-ctl`, or `/tmp/ytm-mpv.sock`.
-They do not need `mpv`, `yt-dlp`, `agy`, or network access.
+They do not need `mpv`, `yt-dlp`, `agy`, or network access. `IsolatedCase` also sets `PATH` to an empty
+per-test `bin/` dir and clears `BIN_DIRS`, so only fake tools a test creates there are found, the same on
+macOS and Linux regardless of what is installed.
 
 ## Test layout
 
@@ -45,6 +49,7 @@ They do not need `mpv`, `yt-dlp`, `agy`, or network access.
 | `tests/test_queue.py` | Flattened queue (chapters as items), next/prev/jump, shuffle/unshuffle, remove, probe targeting |
 | `tests/test_persistence.py` | URL cache, active queue restore, saved playlists, v1 format fixtures |
 | `tests/test_robustness.py` | Atomic writes, corrupt state files, config validation, tool error classes (`run_tool`, `search_outcome`), IPC timeouts, deferred status after seek, per-run `agy` stderr |
+| `tests/test_portability.py` | `find_bin`, Flatpak mpv, socket precedence, `mpv_argv`, built-in `--helper search\|play` (fake yt-dlp / fake mpv IPC), `ytm-ctl` legacy mode, no-`agy` mode, `--doctor`, `install.sh` |
 | `tests/fixtures/*_v1.json` | Synthetic examples of current on-disk formats |
 
 ### Writing tests
@@ -56,8 +61,9 @@ They do not need `mpv`, `yt-dlp`, `agy`, or network access.
   Then assert on mpv traffic with `srv.cmds("seek")`, `srv.sets("pause")`, or `srv.log`.
 - Mock functions that launch subprocesses or reach the network, such as `start_play` search jobs, `run_agy`,
   `_resolve_queue_async`, and `yt-dlp` probes. Tests must stay offline and finish within a few seconds.
-- To exercise real subprocess handling, point a config key (`ytdlp`, `agy`, `ytm_ctl`) at a tiny fake tool
-  created with `write_tool()` (see `tests/test_robustness.py`). Patch `yt.Job` with a fake to feed canned
+- To exercise real subprocess handling, create a tiny fake tool with `write_tool(self.bin / "yt-dlp", body)`
+  (found via `PATH`), or point a config key (`mpv`, `ytdlp`, `agy`, `ytm_ctl`) at one (see
+  `tests/test_robustness.py`, `tests/test_portability.py`). Patch `yt.Job` with a fake to feed canned
   `(rc, output)` pairs into job callbacks.
 - To simulate a slow mpv, set `FakeMpvServer.delay`.
 - If the app needs an mpv command that `FakeMpvServer` does not support, extend the fake in `helpers.py`.

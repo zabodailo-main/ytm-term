@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """ytm-term — a lightweight terminal music companion.
 
-Plays YouTube / YouTube Music through mpv + the ytm-music skill's `ytm-ctl` helper,
-and talks about music through `agy -p` with a small custom agent on a cheap model.
+Plays YouTube / YouTube Music through mpv + yt-dlp (self-contained; the ytm-music
+skill's `ytm-ctl` is optional), and talks about music through `agy -p` with a small custom agent on a cheap model.
 
 Idle guarantee: the main loop blocks in select() with no timeout and the input
 thread blocks in readline, so steady playback costs 0 tokens and ~0 CPU (only
@@ -11,6 +11,7 @@ mpv decoding audio). Activity happens only on track/chapter changes or user inpu
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
@@ -42,7 +43,8 @@ try:
 except ImportError:  # pragma: no cover
     readline = None  # type: ignore[assignment]
 
-APP_DIR = Path(__file__).resolve().parent
+SCRIPT_PATH = Path(__file__).resolve()
+APP_DIR = SCRIPT_PATH.parent
 HOME = Path.home()
 CONFIG_PATH = HOME / ".config" / "ytm-term" / "config.json"
 HISTORY_PATH = HOME / ".config" / "ytm-term" / "history"
@@ -55,10 +57,16 @@ MAX_URL_CACHE = 200
 PLAYLISTS_DIR = HOME / ".config" / "ytm-term" / "playlists"
 BRAIN_DIR = HOME / ".gemini" / "antigravity-cli" / "brain"
 NOTES_DIR = HOME / ".cache" / "ytm-ctl" / "notes"  # shared with the ytm-music skill
-SOCKET_PATH = os.environ.get("YTM_MPV_SOCKET", "/tmp/ytm-mpv.sock")  # same socket as ytm-ctl
-ACTIVE_QUEUE_PATH = HOME / ".config" / "ytm-term" / (
-    "active_queue.json" if SOCKET_PATH == "/tmp/ytm-mpv.sock" else f"active_queue_{Path(SOCKET_PATH).stem}.json"
-)
+DEFAULT_SOCKET = "/tmp/ytm-mpv.sock"  # same socket as ytm-ctl / the ytm-music skill
+SOCKET_PATH = os.environ.get("YTM_MPV_SOCKET", DEFAULT_SOCKET)
+
+
+def active_queue_path(sock: str) -> Path:
+    return HOME / ".config" / "ytm-term" / (
+        "active_queue.json" if sock == DEFAULT_SOCKET else f"active_queue_{Path(sock).stem}.json")
+
+
+ACTIVE_QUEUE_PATH = active_queue_path(SOCKET_PATH)
 AGY_ERR_DIR = Path(tempfile.gettempdir())  # per-run `ytm-term-agy-*.err` files live here
 
 DEFAULTS: dict[str, Any] = {
@@ -68,9 +76,11 @@ DEFAULTS: dict[str, Any] = {
     "auto_continue": "yt",  # "yt" (YouTube Mix, 0 tokens) | "dj" (agy shortlist) | False
     "radio": "yt",  # default radio builder: "yt" (0 tokens) | "dj" (AI-curated)
     "auto_clean": True,  # delete temporary agy conversation after saving transcript locally
-    "ytm_ctl": str(HOME / ".gemini/config/skills/ytm-music/scripts/ytm-ctl"),
-    "ytdlp": shutil.which("yt-dlp") or "/opt/homebrew/bin/yt-dlp",
-    "agy": shutil.which("agy") or str(HOME / ".local/bin/agy"),
+    "ytm_ctl": "",  # optional legacy helper path; "" = built-in search/play
+    "mpv": "",  # "" = auto (PATH, common dirs, then Flatpak io.mpv.Mpv on Linux) | path | "flatpak"
+    "ytdlp": "",  # "" = auto-detect
+    "agy": "",  # "" = auto-detect; DJ features are disabled when agy is missing
+    "socket": "",  # mpv IPC socket; "" = $YTM_MPV_SOCKET or /tmp/ytm-mpv.sock ($XDG_RUNTIME_DIR for Flatpak)
     "history_turns": 4,
     "debounce": 1.2,
     "print_timeout": "120s",
@@ -87,6 +97,8 @@ CONFIG_SCHEMA: dict[str, tuple[str, Callable[[Any], bool]]] = {
     "radio": ('"yt" or "dj"', lambda v: isinstance(v, str) and v.lower() in ("yt", "dj")),
     "auto_clean": ("true or false", lambda v: isinstance(v, bool)),
     "ytm_ctl": ("a path string", lambda v: isinstance(v, str)),
+    "mpv": ('a path string or "flatpak"', lambda v: isinstance(v, str)),
+    "socket": ("a path string", lambda v: isinstance(v, str)),
     "ytdlp": ("a path string", lambda v: isinstance(v, str)),
     "agy": ("a path string", lambda v: isinstance(v, str)),
     "history_turns": ("an integer >= 0", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0),
@@ -168,10 +180,116 @@ def run_tool(argv: list[str], timeout: float) -> tuple[str, str | None]:
     return proc.stdout, None
 
 
+# ───────────────────────────── platform / binaries ──────────────────────────
+
+BIN_DIRS: tuple[Path, ...] = (
+    HOME / ".local" / "bin",
+    Path("/home/linuxbrew/.linuxbrew/bin"),
+    Path("/opt/homebrew/bin"),
+    Path("/usr/local/bin"),
+    Path("/usr/bin"),
+)
+FLATPAK_MPV = "io.mpv.Mpv"
+
+
+def _is_exe(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def find_bin(name: str, configured: str = "") -> str | None:
+    """Locate `name`: an explicit configured path/command wins, then PATH, then BIN_DIRS."""
+    if configured:
+        cand = os.path.expanduser(configured)
+        if os.sep in cand:
+            if _is_exe(cand):
+                return cand
+        elif shutil.which(cand):
+            return shutil.which(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in BIN_DIRS:
+        cand = str(d / name)
+        if _is_exe(cand):
+            return cand
+    return None
+
+
+def flatpak_mpv_available() -> bool:
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return False
+    try:
+        return subprocess.run([flatpak, "info", FLATPAK_MPV], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def resolve_mpv(configured: str = "") -> str | None:
+    """Return a native mpv path, "flatpak" (Linux io.mpv.Mpv), or None."""
+    if configured.strip().lower() == "flatpak":
+        return "flatpak"
+    native = find_bin("mpv", configured)
+    if native:
+        return native
+    if sys.platform.startswith("linux") and flatpak_mpv_available():
+        return "flatpak"
+    return None
+
+
+def xdg_runtime_dir() -> str:
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def resolve_socket(configured: str, mpv_spec: str | None, current: str | None = None) -> str:
+    """$YTM_MPV_SOCKET > config "socket" > $XDG_RUNTIME_DIR/ytm-mpv/sock for Flatpak mpv > current default."""
+    current = SOCKET_PATH if current is None else current
+    if os.environ.get("YTM_MPV_SOCKET"):
+        return os.environ["YTM_MPV_SOCKET"]
+    if configured:
+        return os.path.expanduser(configured)
+    if mpv_spec == "flatpak" and current == DEFAULT_SOCKET:
+        return os.path.join(xdg_runtime_dir(), "ytm-mpv", "sock")  # Flatpak has a private /tmp
+    return current
+
+
+def sidecar_path(sock: str, suffix: str) -> str:
+    """pid/log file next to the socket; /tmp/ytm-mpv.sock -> /tmp/ytm-mpv.pid (same as ytm-ctl)."""
+    p = Path(sock)
+    return str(p.with_suffix(suffix)) if p.suffix else str(p) + suffix
+
+
+def mpv_argv(mpv_spec: str, sock: str, ytdlp: str | None, urls: list[str]) -> list[str]:
+    """Command line that starts a detached, audio-only mpv listening on `sock`."""
+    common = ["--no-video", "--really-quiet", f"--input-ipc-server={sock}",
+              f"--log-file={sidecar_path(sock, '.log')}", "--ytdl=yes", "--ytdl-format=bestaudio/best"]
+    if mpv_spec == "flatpak":
+        sock_dir = os.path.dirname(sock)
+        rt = xdg_runtime_dir().rstrip("/")
+        share = ("xdg-run/" + os.path.relpath(sock_dir, rt) if sock_dir.startswith(rt + "/") else sock_dir) + ":create"
+        # host yt-dlp paths are invisible inside the sandbox: let io.mpv.Mpv use its bundled yt-dlp
+        return [shutil.which("flatpak") or "flatpak", "run", f"--filesystem={share}", FLATPAK_MPV, *common, *urls]
+    hook = [f"--script-opts=ytdl_hook-ytdl_path={ytdlp}"] if ytdlp else []
+    return [mpv_spec, *common, *hook, *urls]
+
+
+def install_hint(tool: str) -> str:
+    if sys.platform == "darwin":
+        return f"install with: brew install {tool}"
+    if tool == "mpv":
+        return "install mpv via your package manager, Linuxbrew (brew install mpv) or Flatpak (io.mpv.Mpv)"
+    if tool == "yt-dlp":
+        return "install yt-dlp via pipx, Linuxbrew, or the standalone binary in ~/.local/bin"
+    return f"install {tool} and make sure it is on PATH"
+
+
 def search_outcome(rc: int, out: str) -> tuple[list[dict[str, Any]], str | None]:
-    """Classify `ytm-ctl search` output: (results, error). Empty results + no error means "no results"."""
+    """Classify search helper output (built-in or ytm-ctl): (results, error). Empty results + no error means "no results"."""
     lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
     if rc != 0:
+        if lines and "No playable video results" in lines[-1]:  # legacy ytm-ctl reports "no results" as an error
+            return [], None
         return [], (lines[-1][:200] if lines else f"search exited {rc}")
     res = App._parse_json(out)
     if res is None:
@@ -688,8 +806,15 @@ class App:
     STATUS_FALLBACK = 0.4  # seconds to wait for playback-restart before printing status after a seek
 
     def __init__(self) -> None:
+        global SOCKET_PATH, ACTIVE_QUEUE_PATH
         self.cfg, self.cfg_warnings = load_config(CONFIG_PATH)
-        self.mpv = Mpv(SOCKET_PATH, timeout=float(self.cfg["ipc_timeout"]))
+        self.mpv_bin = resolve_mpv(str(self.cfg["mpv"]))
+        sock = resolve_socket(str(self.cfg["socket"]), self.mpv_bin)
+        if sock != SOCKET_PATH:
+            SOCKET_PATH, ACTIVE_QUEUE_PATH = sock, active_queue_path(sock)
+        self.socket_path = sock
+        self.mpv = Mpv(sock, timeout=float(self.cfg["ipc_timeout"]))
+        self.ytm_ctl_warned = False
         self.jobs: list[Job] = []
         self.inq: queue.Queue[str | None] = queue.Queue()
         self.cbq: queue.Queue[Callable[[], None]] = queue.Queue()
@@ -804,7 +929,8 @@ class App:
         tty_state = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
         self._load_history()
         self._setup_readline()
-        print(bold("ytm-term") + dim(f"  · model {self.cfg['model']} · web {'on' if self.cfg['web'] else 'off'}"
+        dj_state = f"model {self.cfg['model']}" if self._agy_bin() else "DJ off (agy not found)"
+        print(bold("ytm-term") + dim(f"  · {dj_state} · web {'on' if self.cfg['web'] else 'off'}"
                                      f" · session {'on' if self.cfg['session'] else 'off'} · 'help' for commands"))
         width = min(76, max(44, shutil.get_terminal_size((76, 24)).columns))
         ruler = dim("#" * width)
@@ -1496,11 +1622,46 @@ class App:
         return True
 
     # ── playback helpers ─────────────────────────────────────────────────────
-    def ytm_ctl(self) -> str:
-        path = os.path.expanduser(self.cfg["ytm_ctl"])
-        if not os.path.isfile(path):
-            raise RuntimeError(f"ytm-ctl not found at {path} (set 'ytm_ctl' in {CONFIG_PATH})")
-        return path
+    def _legacy_ctl(self) -> str | None:
+        """Configured ytm-ctl path, or None to use the built-in helper (warns once if it is missing)."""
+        conf = str(self.cfg.get("ytm_ctl") or "")
+        if not conf:
+            return None
+        path = os.path.expanduser(conf)
+        if os.path.isfile(path):
+            return path
+        if not self.ytm_ctl_warned:
+            self.ytm_ctl_warned = True
+            emit(yellow(f"⚠ ytm-ctl not found at {path} — using the built-in helper"))
+        return None
+
+    def search_argv(self, query: str, count: int, chapters: bool = False) -> list[str]:
+        flags = ["-n", str(count)] + (["-c"] if chapters else [])
+        ctl = self._legacy_ctl()
+        if ctl:
+            return [sys.executable, ctl, "search", *flags, query]
+        return [sys.executable, str(SCRIPT_PATH), "--helper", "search", *flags,
+                "--ytdlp", self._ytdlp_bin(), "--", query]
+
+    def play_argv(self, url: str, chapters: bool = False) -> list[str]:
+        """argv that replaces the running player with `url`; raises RuntimeError if mpv is missing."""
+        ctl = self._legacy_ctl()
+        if ctl:
+            return [sys.executable, ctl, "play"] + (["-c"] if chapters else []) + [url]
+        if self.mpv_bin is None:
+            self.mpv_bin = resolve_mpv(str(self.cfg["mpv"]))  # installed since startup?
+        if self.mpv_bin is None:
+            raise RuntimeError(f"mpv not found — {install_hint('mpv')} (or set 'mpv' in {CONFIG_PATH})")
+        ytdlp = find_bin("yt-dlp", str(self.cfg["ytdlp"])) or ""
+        return [sys.executable, str(SCRIPT_PATH), "--helper", "play", "--mpv", self.mpv_bin,
+                "--socket", self.socket_path, "--ytdlp", ytdlp, "--", url]
+
+    def _agy_bin(self) -> str | None:
+        return find_bin("agy", str(self.cfg["agy"]))
+
+    def _no_agy(self) -> None:
+        emit(yellow(f"DJ unavailable: agy not found (install it or set 'agy' in {CONFIG_PATH}). ")
+             + dim("0-token commands still work: play, album, search, add, radio yt, continue yt, q, pl."))
 
     @staticmethod
     def _meta_key(url: str) -> str:
@@ -1559,7 +1720,14 @@ class App:
         self.reset_continuation()
 
         def launch_urls(urls: list[str]) -> None:
-            argv = [sys.executable, self.ytm_ctl(), "play"] + (["-c"] if chapters else []) + [urls[0]]
+            try:
+                argv = self.play_argv(urls[0], chapters)
+            except RuntimeError as exc:
+                self.loading = False
+                self.after_play.clear()
+                self.after_play_fn = None
+                emit(red(str(exc)))
+                return
 
             def done(rc: int, out: str) -> None:
                 self.loading = False
@@ -1598,7 +1766,7 @@ class App:
             return
 
         count = "1" if chapters else "5"
-        s_argv = [sys.executable, self.ytm_ctl(), "search", "-n", count] + (["-c"] if chapters else []) + [target]
+        s_argv = self.search_argv(target, int(count), chapters)
 
         def search_done(rc: int, out: str) -> None:
             res, err = search_outcome(rc, out)
@@ -1651,7 +1819,7 @@ class App:
                 emit(green("+ queued ") + short(res[0]["title"], 70) + dim(f" ({res[0].get('duration')})"))
                 self._bg_probe_queue()
 
-        self.jobs.append(Job("search", [sys.executable, self.ytm_ctl(), "search", "-n", "1", target], done))
+        self.jobs.append(Job("search", self.search_argv(target, 1), done))
 
     def search(self, query: str) -> None:
         emit(dim(f"… youtube search → {short(query, 60)}"))
@@ -1670,7 +1838,7 @@ class App:
             lines = [f"  {bold(str(i))}. {short(r['title'], 72)} {dim(r.get('duration') or '')}" for i, r in enumerate(res, 1)]
             emit("\n".join(lines) + "\n" + dim("  type a number to play it, or 'add N' to queue it"))
 
-        self.jobs.append(Job("search", [sys.executable, self.ytm_ctl(), "search", "-n", "5", query], done))
+        self.jobs.append(Job("search", self.search_argv(query, 5), done))
 
     @staticmethod
     def _parse_json(out: str) -> Any:
@@ -2725,7 +2893,7 @@ class App:
 
     def agy_argv(self, prompt: str) -> list[str]:
         agent = "ytm-dj" if self.cfg["web"] else "ytm-dj-noweb"
-        return [os.path.expanduser(self.cfg["agy"]), "--agent", agent, "--model", self.cfg["model"],
+        return [self._agy_bin() or os.path.expanduser(str(self.cfg["agy"]) or "agy"), "--agent", agent, "--model", self.cfg["model"],
                 "--disable-slash-commands", "--output-format", "json",
                 "--print-timeout", str(self.cfg["print_timeout"]), "-p", prompt]
 
@@ -2773,7 +2941,11 @@ class App:
             self.available_models = models
             on_ready(models)
 
-        self.jobs.append(Job("models", [os.path.expanduser(self.cfg["agy"]), "models"], done, merge_stderr=True))
+        agy = self._agy_bin()
+        if agy is None:
+            self._no_agy()
+            return
+        self.jobs.append(Job("models", [agy, "models"], done, merge_stderr=True))
 
     def list_models(self) -> None:
         def show(models: list[tuple[str, str]]) -> None:
@@ -2830,6 +3002,9 @@ class App:
 
     def run_agy(self, kind: str, prompt: str, on_text: Callable[[str], None], note: str,
                 _retried_model: bool = False) -> None:
+        if self._agy_bin() is None:
+            self._no_agy()
+            return
         for j in [j for j in self.jobs if j.kind == kind]:  # latest request of a kind wins
             j.kill()
             self.jobs.remove(j)
@@ -2879,7 +3054,7 @@ class App:
         try:
             job = Job(kind, self.agy_argv(prompt), done, cwd=str(APP_DIR), merge_stderr=False)
         except FileNotFoundError:
-            emit(red(f"DJ unavailable: agy not found at {self.cfg['agy']} (set 'agy' in {CONFIG_PATH})"))
+            self._no_agy()
             return
         self.jobs.append(job)
 
@@ -2945,7 +3120,10 @@ class App:
             if not quiet:
                 emit(dim("nothing to clean"))
             return
-        argv = [os.path.expanduser(self.cfg["agy"]), "conversations", "clean", "--yes", *clean_ids]
+        agy = self._agy_bin()
+        if agy is None:
+            return
+        argv = [agy, "conversations", "clean", "--yes", *clean_ids]
 
         def done(rc: int, out: str) -> None:
             if not quiet:
@@ -3242,13 +3420,7 @@ class App:
         return "dj" if str(v).lower() == "dj" else "yt"
 
     def _ytdlp_bin(self) -> str:
-        cand = os.path.expanduser(str(self.cfg.get("ytdlp") or ""))
-        if cand and os.path.isfile(cand):
-            return cand
-        for p in (shutil.which("yt-dlp"), str(HOME / ".local/bin/yt-dlp"), "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"):
-            if p and os.path.isfile(p):
-                return p
-        return "yt-dlp"
+        return find_bin("yt-dlp", str(self.cfg["ytdlp"])) or "yt-dlp"  # bare name -> run_tool reports "not found"
 
     def reset_continuation(self) -> None:
         self.options, self.opt_urls, self.opt_choice = [], {}, 0
@@ -3460,7 +3632,7 @@ class App:
                 self.opt_queued_idx = len(pl)
                 emit(green("+ auto-queued next: ") + short(pick["title"], 70))
 
-        argv = [sys.executable, self.ytm_ctl(), "search", "-n", "5"] + (["-c"] if self.opt_chapters else []) + [query]
+        argv = self.search_argv(query, 5, self.opt_chapters)
         self.jobs.append(Job("queue_opt", argv, done))
 
     # ── Radio Mode (long playlist from current queue or seed/prompt) ──────────
@@ -3606,7 +3778,7 @@ class App:
                     return
                 build_from_seeds([vid], set(), f"yt: {short(res[0].get('title') or query, 35)}")
 
-            self.jobs.append(Job("radio", [sys.executable, self.ytm_ctl(), "search", "-n", "1", query], seed_done))
+            self.jobs.append(Job("radio", self.search_argv(query, 1), seed_done))
             return
 
         pl = self.mpv.get("playlist") or []
@@ -3700,10 +3872,308 @@ class App:
         self.run_agy("chat", prompt, on_resp, f"dj radio ({self.cfg['model']}) ← {short(query or 'current playlist', 45)}")
 
 
+# ───────────────────────────── built-in helpers (replace ytm-ctl) ─────────────
+# Run as `ytm-term --helper search|play ...` in a subprocess so slow yt-dlp/mpv startup never
+# blocks the select loop. Output contract matches `ytm-ctl search|play` (JSON list / last-line error).
+
+def _helper_die(msg: str) -> None:
+    print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def normalize_search_query(target: str, count: int) -> tuple[str, int]:
+    """Strip ytsearch/ytmsearch[N]: prefixes; return (query, count)."""
+    query = target.strip()
+    for prefix in ("ytmsearch", "ytsearch"):
+        if query.startswith(prefix):
+            num, sep, rest = query[len(prefix):].partition(":")
+            if sep and (num == "" or num.isdigit()):
+                count = max(1, int(num)) if num.isdigit() else count
+                query = rest.strip()
+                break
+    return query, count
+
+
+def search_youtube(ytdlp: str, query: str, count: int, prefer_chapters: bool = False) -> list[dict[str, Any]]:
+    """yt-dlp search -> [{title, duration, url[, has_chapters]}]; raises RuntimeError on tool failure."""
+    query, count = normalize_search_query(query, count)
+    if not query:
+        raise RuntimeError("empty search query")
+    if prefer_chapters:  # full extraction so chaptered (album) uploads can be ranked first
+        out, err = run_tool([ytdlp, "--no-warnings", "--ignore-errors", "--print",
+                             "%(title)s\t%(duration_string)s\t%(webpage_url)s\t%(chapters.0.title)s",
+                             f"ytsearch{max(count + 2, 4)}:{query}"], 60)
+        if err:
+            raise RuntimeError(err)
+        chaptered: list[dict[str, Any]] = []
+        plain: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for ln in out.splitlines():
+            parts = ln.split("\t", 3)
+            if len(parts) < 3 or "/watch?" not in parts[2] or parts[2].strip() in seen:
+                continue
+            url = parts[2].strip()
+            seen.add(url)
+            has_ch = len(parts) > 3 and parts[3].strip() not in ("", "NA")
+            rec = {"title": parts[0].strip(), "duration": parts[1].strip(), "url": url, "has_chapters": has_ch}
+            (chaptered if has_ch else plain).append(rec)
+        if chaptered or plain:
+            return (chaptered + plain)[:count]
+    out, err = run_tool([ytdlp, "--flat-playlist", "--no-warnings", "--print",
+                         "%(title)s\t%(duration_string)s\t%(url)s", f"ytsearch{max(count + 3, 5)}:{query}"], 30)
+    if err:
+        raise RuntimeError(err)
+    results = []
+    for ln in out.splitlines():
+        parts = ln.split("\t", 2)
+        if len(parts) == 3 and "/watch?" in parts[2]:
+            results.append({"title": parts[0].strip(), "duration": parts[1].strip(), "url": parts[2].strip()})
+    return results[:count]
+
+
+def _ipc_get(sock: str, prop: str, timeout: float = 1.0) -> Any:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(sock)
+            s.sendall((json.dumps({"command": ["get_property", prop], "request_id": 1}) + "\n").encode())
+            buf = b""
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                chunk = s.recv(65536)
+                if not chunk:
+                    return None
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    try:
+                        msg = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if msg.get("request_id") == 1:
+                        return msg.get("data") if msg.get("error") == "success" else None
+    except OSError:
+        return None
+    return None
+
+
+def _wait_until(cond: Callable[[], bool], timeout: float, step: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    try:  # reap it if it's our own exited child (a zombie still answers kill 0)
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # exists but not ours
+    return True
+
+
+def stop_existing_player(sock: str) -> None:
+    """Quit the mpv on `sock` (IPC, then pid file) and remove stale socket/pid files."""
+    pid_path = Path(sidecar_path(sock, ".pid"))
+    try:
+        pid: int | None = int(pid_path.read_text().strip())
+    except (OSError, ValueError):
+        pid = None
+    if os.path.exists(sock):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.0)
+                s.connect(sock)
+                s.sendall(b'{"command":["quit"]}\n')
+            # mpv removes its socket on exit; don't wait longer than needed
+            _wait_until(lambda: not os.path.exists(sock) and (pid is None or not _pid_alive(pid)), 1.0)
+        except OSError:
+            pass
+    if pid is not None and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            _wait_until(lambda: not _pid_alive(pid), 1.0)
+        except OSError:
+            pass
+    for leftover in (pid_path, Path(sock)):
+        try:
+            leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def launch_player(mpv_spec: str, sock: str, ytdlp: str | None, urls: list[str],
+                  ready_timeout: float = 8.0, title_timeout: float = 8.0) -> None:
+    """Replace any running player with a detached mpv on `sock`; raise RuntimeError on failure."""
+    stop_existing_player(sock)
+    os.makedirs(os.path.dirname(sock) or ".", exist_ok=True)
+    argv = mpv_argv(mpv_spec, sock, ytdlp, urls)
+    try:
+        with open(os.devnull, "r+b") as devnull:
+            proc = subprocess.Popen(argv, stdin=devnull, stdout=devnull, stderr=devnull, start_new_session=True)
+    except OSError as exc:
+        raise RuntimeError(f"cannot start {argv[0]}: {exc}") from exc
+    try:
+        Path(sidecar_path(sock, ".pid")).write_text(f"{proc.pid}\n")
+    except OSError:
+        pass
+    log = sidecar_path(sock, ".log")
+
+    def fail(msg: str) -> None:
+        if proc.poll() is None:  # never leave a half-started player behind
+            proc.kill()
+        proc.wait()
+        with contextlib.suppress(OSError):
+            os.unlink(sidecar_path(sock, ".pid"))
+        raise RuntimeError(msg)
+
+    deadline = time.monotonic() + ready_timeout
+    while True:
+        if proc.poll() is not None:
+            fail(f"mpv exited early (code {proc.returncode}); see {log}")
+        if os.path.exists(sock) and _ipc_get(sock, "pid") is not None:
+            break
+        if time.monotonic() >= deadline:
+            fail(f"mpv did not open {sock} within {ready_timeout:g}s; see {log}")
+        time.sleep(0.1)
+    deadline = time.monotonic() + title_timeout  # let ytdl_hook resolve the real title (best effort)
+    while time.monotonic() < deadline and proc.poll() is None:
+        title = _ipc_get(sock, "media-title")
+        if isinstance(title, str) and title and not is_urlish(title) and not title.startswith("watch?"):
+            break
+        time.sleep(0.2)
+    if proc.poll() is not None:
+        fail(f"mpv exited early (code {proc.returncode}); see {log}")
+    proc.returncode = 0  # detached on purpose: outlives this helper, so don't warn about not waiting on it
+
+
+def helper_main(argv: list[str]) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="ytm-term --helper")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("search")
+    sp.add_argument("-n", "--count", type=int, default=5)
+    sp.add_argument("-c", "--prefer-chapters", action="store_true")
+    sp.add_argument("--ytdlp", default="")
+    sp.add_argument("query", nargs="+")
+    pp = sub.add_parser("play")
+    pp.add_argument("--mpv", required=True)
+    pp.add_argument("--socket", required=True)
+    pp.add_argument("--ytdlp", default="")
+    pp.add_argument("urls", nargs="+")
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "search":
+            ytdlp = find_bin("yt-dlp", args.ytdlp)
+            if not ytdlp:
+                _helper_die(f"yt-dlp not found ({install_hint('yt-dlp')})")
+            print(json.dumps(search_youtube(ytdlp, " ".join(args.query), max(1, args.count), args.prefer_chapters)))
+        else:
+            launch_player(args.mpv, args.socket, args.ytdlp or None, args.urls)
+            print("ok")
+    except RuntimeError as exc:
+        _helper_die(str(exc))
+    return 0
+
+
+# ───────────────────────────── --doctor ──────────────────────────────────────
+
+def _tool_version(argv: list[str]) -> str:
+    out, err = run_tool(argv, 10)
+    return err or (out.strip().splitlines() or ["?"])[0][:70]
+
+
+def doctor() -> int:
+    """Print an environment report; return 0 when everything required for playback is present."""
+    ok_mark, bad_mark, opt_mark = green("✓"), red("✗"), yellow("–")
+    problems = 0
+
+    def line(mark: str, label: str, detail: str) -> None:
+        print(f"  {mark} {label:<10} {detail}")
+
+    print(bold("ytm-term doctor") + dim(f"  ({sys.platform}, {SCRIPT_PATH})"))
+    py_ok = sys.version_info >= (3, 9)
+    line(ok_mark if py_ok else bad_mark, "python", sys.version.split()[0] + ("" if py_ok else " (3.9+ required)"))
+    problems += not py_ok
+    cfg, warnings = load_config(CONFIG_PATH)
+    line(ok_mark if not warnings else opt_mark, "config",
+         f"{CONFIG_PATH}" + ("" if CONFIG_PATH.exists() else " (not present; defaults)"))
+    for w in warnings:
+        print(f"      {yellow(w)}")
+    mpv = resolve_mpv(str(cfg["mpv"]))
+    if mpv == "flatpak":
+        line(ok_mark, "mpv", f"Flatpak {FLATPAK_MPV}")
+    elif mpv:
+        line(ok_mark, "mpv", f"{mpv}  {dim(_tool_version([mpv, '--version']))}")
+    else:
+        line(bad_mark, "mpv", f"not found — {install_hint('mpv')}")
+        problems += 1
+    ytdlp = find_bin("yt-dlp", str(cfg["ytdlp"]))
+    if ytdlp:
+        line(ok_mark, "yt-dlp", f"{ytdlp}  {dim(_tool_version([ytdlp, '--version']))}")
+    else:
+        line(bad_mark, "yt-dlp", f"not found — {install_hint('yt-dlp')}")
+        problems += 1
+    agy = find_bin("agy", str(cfg["agy"]))
+    line(ok_mark if agy else opt_mark, "agy", agy or "not found (optional) — DJ commands disabled; 0-token playback works")
+    ctl = str(cfg["ytm_ctl"])
+    if ctl:
+        ctl_ok = os.path.isfile(os.path.expanduser(ctl))
+        line(ok_mark if ctl_ok else opt_mark, "ytm-ctl", ctl if ctl_ok else f"{ctl} missing — using built-in helper")
+    else:
+        line(ok_mark, "ytm-ctl", "not needed (built-in search/play)")
+    sock = resolve_socket(str(cfg["socket"]), mpv)
+    if os.path.exists(sock):
+        pid = _ipc_get(sock, "pid")
+        line(ok_mark if pid is not None else opt_mark, "socket",
+             f"{sock} — " + (f"player running (pid {pid})" if pid is not None else "stale (no player answering)"))
+    else:
+        sock_dir = os.path.dirname(sock) or "."
+        writable = os.access(sock_dir, os.W_OK) or not os.path.exists(sock_dir)
+        line(ok_mark if writable else bad_mark, "socket", f"{sock} — no player running"
+             + ("" if writable else f" ({sock_dir} not writable)"))
+        problems += not writable
+    if len(sock.encode()) > 100:
+        print(f"      {yellow('socket path is long; macOS limits Unix socket paths to ~104 bytes')}")
+    state = CONFIG_PATH.parent
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+        state_ok = os.access(state, os.W_OK)
+    except OSError:
+        state_ok = False
+    line(ok_mark if state_ok else bad_mark, "state", f"{state}" + ("" if state_ok else " not writable"))
+    problems += not state_ok
+    if readline is None:
+        line(opt_mark, "readline", "unavailable (no line editing / Tab completion)")
+    else:
+        backend = getattr(readline, "backend", None)  # Python 3.13+
+        libedit = backend == "editline" or "libedit" in (getattr(readline, "__doc__", "") or "")
+        flavor = "libedit" if libedit else "GNU readline"
+        line(ok_mark, "readline", flavor)
+    print(green("ready") if not problems else red(f"{problems} problem(s) found"))
+    return 0 if not problems else 1
+
+
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
-        print(__doc__.strip() + "\n\n" + HELP)
+        print(__doc__.strip() + "\n\n" + HELP + "\n\n  ytm-term --doctor    check mpv / yt-dlp / agy / socket setup")
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "--doctor":
+        sys.exit(doctor())
+    if len(sys.argv) > 1 and sys.argv[1] == "--helper":
+        sys.exit(helper_main(sys.argv[2:]))
     App().run()
 
 

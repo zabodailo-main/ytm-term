@@ -6,12 +6,36 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ## [Unreleased]
 
 ### Added
+- **Self-contained playback and search (Stage 2):** `ytm-term` no longer needs `ytm-ctl`. Built-in helpers
+  (`ytm-term --helper search|play`, run as background jobs so the UI never blocks) search with `yt-dlp`
+  (chaptered albums ranked first for `album`) and launch a detached `mpv` with the same socket, pid and log
+  files as `ytm-ctl`, so the agent skill and `ytm-term` still share one player.
+- **Binary discovery (Stage 2):** `mpv`, `yt-dlp` and `agy` are found via config, `PATH`, then `~/.local/bin`,
+  `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`.
+- **Flatpak mpv (Stage 2):** on Linux, if no native `mpv` exists and `io.mpv.Mpv` is installed (or
+  `"mpv": "flatpak"`), it is launched with `--filesystem=xdg-run/ytm-mpv:create`, the socket moves to
+  `$XDG_RUNTIME_DIR/ytm-mpv/sock`, and the host `yt-dlp` path is not passed into the sandbox.
+- New config keys `mpv` and `socket` (precedence: `YTM_MPV_SOCKET` > `socket` > Flatpak runtime dir >
+  `/tmp/ytm-mpv.sock`). A non-default socket gets its own `active_queue_<name>.json`.
+- **`ytm-term --doctor` (Stage 2):** checks python, config warnings, mpv/Flatpak, yt-dlp, agy, ytm-ctl,
+  socket state, state dir and readline flavor; exits 1 with install hints when a required tool is missing.
+- **`install.sh` (Stage 2):** POSIX `sh`; symlinks `${BIN_DIR:-~/.local/bin}/ytm-term`, warns if that dir is
+  not on `PATH`, then runs `--doctor` (`--no-doctor` to skip).
 - **Config validation (Stage 1):** `config.json` is checked against a schema (`CONFIG_SCHEMA`). Invalid JSON
   (with line/column), non-object files, unknown keys (with a "did you mean" hint) and wrong value types now
   print a `⚠ config:` warning at startup instead of being silently ignored. Bad values keep their default.
 - New config key `ipc_timeout` (default `1.0` s) for mpv IPC requests.
 
 ### Changed
+- **`ytm-ctl` is optional / legacy (Stage 2):** default `ytm_ctl`, `ytdlp` and `agy` config values are now
+  empty (auto-detect) instead of macOS paths. Set `ytm_ctl` to keep using the script; a configured path that
+  is missing warns once and uses the built-in helpers. Its "No playable video results" exit is treated as
+  "no results", not as an error.
+- **No-`agy` mode (Stage 2):** without `agy`, the banner shows `DJ off (agy not found)` and DJ commands
+  print an install hint instead of an error; all 0-token commands keep working.
+- `play` without `mpv` prints `mpv not found` with an install hint and does not leave the app in a
+  "loading" state.
+- Replacing a running player waits for mpv to actually exit (up to 1 s) instead of fixed sleeps.
 - **Atomic writes (Stage 1):** `url_cache.json`, `active_queue.json`, `playlists/*.json`, notes,
   `tip_index` and local transcript copies are written to a temp file and moved into place with `os.replace`.
   A crash or full disk can no longer leave a truncated file.
@@ -39,6 +63,12 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `Mpv.connect()` leaked a socket file descriptor when the socket file existed but mpv was gone.
 
 ### Tests
+- **Stage 2 portability:** `tests/test_portability.py` (30 tests; suite total 137). Covers binary discovery
+  order, Flatpak detection/argv, socket precedence, built-in search against a fake `yt-dlp` (chapter
+  ranking, flat search, missing/failing tool), `launch_player` against a fake mpv that serves IPC (pid file,
+  replace running player, early exit, hung player is killed), `--helper play` end-to-end, legacy `ytm-ctl`
+  mode, no-`agy` hints, `--doctor` exit codes and `install.sh`. `IsolatedCase` now uses a hermetic `PATH`.
+  Passes on Python 3.9, 3.12 and 3.15 (macOS); 11/11 injected Stage 2 regressions caught.
 - **Stage 0 safety net:** added an offline `unittest` suite with 71 tests under `tests/`.
   - `FakeMpvServer`: threaded Unix-socket emulation of mpv JSON-IPC (playlist, chapters, set/get, loadfile,
     playlist-remove, seek, cycle, quit, events) so the real `Mpv` client and queue logic are tested end-to-end.
@@ -56,6 +86,10 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stderr files. `FakeMpvServer` gained a `delay` knob, and the suite runs clean with `-W error::ResourceWarning`.
 
 ### Docs
+- README: requirements (agy optional, Flatpak mpv, Python ≥ 3.9), "Install & check" (`install.sh`,
+  `--doctor`), new config keys `mpv`/`socket`, auto-detect semantics, legacy `ytm_ctl`.
+- PORTABILITY: steps 1–4 marked done; §1 quick start uses `install.sh`; step 5 (on-device) remains manual.
+- CONTRIBUTING: POSIX `sh` and Python 3.9 rules, hermetic `PATH` in tests, `test_portability.py` layout row.
 - CONTRIBUTING: cross-platform rule (macOS + Linux), test-layout entry for `test_robustness.py`,
   and guidance on fake tools and a slow fake mpv.
 - README: documented config warnings and `ipc_timeout`.

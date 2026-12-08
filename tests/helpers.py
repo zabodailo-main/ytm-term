@@ -277,10 +277,17 @@ class IsolatedCase(unittest.TestCase):
     def setUp(self) -> None:
         # short dir: macOS limits Unix socket paths to ~104 bytes
         self.tmp = Path(tempfile.mkdtemp(prefix="ytmt", dir="/tmp" if os.path.isdir("/tmp") else None))
-        self._saved = {a: getattr(yt, a) for a in (*self.PATH_ATTRS, "SOCKET_PATH", "emit")}
+        self._saved = {a: getattr(yt, a) for a in (*self.PATH_ATTRS, "SOCKET_PATH", "emit", "BIN_DIRS")}
         for attr, rel in self.PATH_ATTRS.items():
             setattr(yt, attr, self.tmp / rel)
         yt.AGY_ERR_DIR.mkdir()
+        # hermetic binary lookup: only tools a test puts in self.bin are found (same on macOS and Linux)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        yt.BIN_DIRS = ()
+        self._saved_env = {k: os.environ.get(k) for k in ("PATH", "YTM_MPV_SOCKET", "XDG_RUNTIME_DIR")}
+        os.environ["PATH"] = str(self.bin)
+        os.environ.pop("YTM_MPV_SOCKET", None)
         self.sock_path = str(self.tmp / "mpv.sock")
         yt.SOCKET_PATH = self.sock_path
         self.out: list[str] = []
@@ -300,6 +307,11 @@ class IsolatedCase(unittest.TestCase):
             self.server.close()
         for attr, val in self._saved.items():
             setattr(yt, attr, val)
+        for key, val in self._saved_env.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def start_server(self, items: list[dict[str, Any]] | None = None) -> FakeMpvServer:

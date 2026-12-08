@@ -2,19 +2,35 @@
 
 A light terminal music companion. It gives the experience of the `ytm-music` agent skill without running a full agent:
 
-- **Playback** through `mpv` + `yt-dlp` and the skill's `ytm-ctl` helper. It uses the same socket, `/tmp/ytm-mpv.sock`, so `ytm-term` and the agent skill can control the same player.
+- **Playback** through `mpv` + `yt-dlp`, launched and searched by `ytm-term` itself (no `ytm-ctl` needed). It uses the same socket as the agent skill, `/tmp/ytm-mpv.sock`, so `ytm-term` and the skill can control the same player.
 - **Talk about music** through `agy -p` and a small custom agent (`ytm-dj`) on a cheap model (`gemini-4-hydrogen-low` by default).
 - **No idle cost:** while music plays and you're not typing, the app sits in `select()` with no timeout. That means **0 tokens and ~0 % CPU**; only `mpv` decodes audio. Activity happens only on a track or chapter change, or when you type.
 
 ## Requirements
 
-`python3` (standard library only), `mpv`, `yt-dlp`, `agy` (logged in), and
-`~/.gemini/config/skills/ytm-music/scripts/ytm-ctl`.
+- `python3` ≥ 3.9 (standard library only)
+- `mpv` (native, or the Flatpak `io.mpv.Mpv` on Linux/SteamOS)
+- `yt-dlp`
+- `agy` (logged in) — **optional**. Without it the DJ/companion commands print a hint, and everything
+  else (play, album, search, queue, shuffle, playlists, `radio yt`, `continue yt`) works at 0 tokens.
+
+Binaries are found on `PATH`, then in `~/.local/bin`, `/home/linuxbrew/.linuxbrew/bin`, `/opt/homebrew/bin`,
+`/usr/local/bin` and `/usr/bin`, so launching from a GUI or non-login shell works too.
+Works on macOS and Linux. Platform details, Steam Deck and Flatpak notes: [`PORTABILITY.md`](PORTABILITY.md).
+
+## Install & check
+
+```sh
+./install.sh             # symlinks ~/.local/bin/ytm-term (or $BIN_DIR) and runs the doctor
+ytm-term --doctor        # checks python, config, mpv/Flatpak, yt-dlp, agy, socket, state dir, readline
+```
+
+`--doctor` exits non-zero if a required tool is missing and prints an install hint for each one.
 
 ## Run
 
 ```sh
-ytm-term            # symlinked from ~/bin/ytm-term
+ytm-term
 ```
 
 If something is already playing (for example, started by the agent skill), `ytm-term` attaches to it.
@@ -71,10 +87,17 @@ Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
 
 ```json
 { "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "auto_clean": true,
-  "ytm_ctl": "~/.gemini/config/skills/ytm-music/scripts/ytm-ctl",
-  "agy": "~/.local/bin/agy", "history_turns": 4, "debounce": 1.2, "print_timeout": "120s",
-  "ipc_timeout": 1.0 }
+  "history_turns": 4, "debounce": 1.2, "print_timeout": "120s", "ipc_timeout": 1.0,
+  "mpv": "", "ytdlp": "", "agy": "", "socket": "", "ytm_ctl": "" }
 ```
+
+Tool and socket keys are empty (auto-detect) by default:
+- `mpv`, `ytdlp`, `agy`: a path or command name. If the configured path does not exist, the normal search is used.
+  `"mpv": "flatpak"` forces the Flatpak `io.mpv.Mpv`.
+- `socket`: mpv IPC socket. Precedence: `YTM_MPV_SOCKET` env > `socket` > `$XDG_RUNTIME_DIR/ytm-mpv/sock`
+  (only when using Flatpak mpv, whose `/tmp` is private) > `/tmp/ytm-mpv.sock`. The pid/log files sit next to it.
+- `ytm_ctl`: optional legacy mode. When set to an existing `ytm-ctl` script, search and play go through it
+  instead of the built-in helpers. A missing path prints one warning and uses the built-in helpers.
 
 At startup, `ytm-term` prints a `⚠ config:` warning and falls back to the default for:
 - invalid JSON,
@@ -96,5 +119,5 @@ At startup, `ytm-term` prints a `⚠ config:` warning and falls back to the defa
 python3 -m unittest discover -s tests
 ```
 
-The suite is offline, uses only the standard library, and runs in about 1 s. It runs against a fake mpv IPC server and a sandboxed state directory.
+The suite is offline, uses only the standard library, and runs in about 10 s (most of it is starting tiny fake `mpv`/`yt-dlp` processes). It runs against a fake mpv IPC server and a sandboxed state directory.
 Every change must update [`CHANGELOG.md`](CHANGELOG.md) and add or extend tests. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
