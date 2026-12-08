@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .. import paths
-from ..commands import CMD_ALIASES, CMD_NEEDS_ARG, CMD_SPEC, HELP
+from ..commands import CMD_ALIASES, CMD_NEEDS_ARG, CMD_SPEC, HELP_SECTIONS
 from ..config import atomic_write_text
 from ..paths import APP_DIR
 from ..term import bold, cyan, dim, emit, readline
@@ -47,11 +47,8 @@ class ReplMixin:
             except OSError:
                 pass
         if not tips:
-            plain_help = re.sub(r"\x1b\[[0-9;]*m", "", HELP)
-            for ln in plain_help.splitlines():
-                s = ln.strip()
-                if s and not s.endswith(")") and not s.startswith(("Playback", "Companion", "App")):
-                    tips.append(re.sub(r"\s{2,}", " — ", s, count=1))
+            for _, title, _, rows in HELP_SECTIONS:
+                tips.extend(f"[{title}] {usage} — {desc}" for usage, desc in rows)
         return tips or ["Type 'help' for all playback and DJ commands."]
 
     @classmethod

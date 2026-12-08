@@ -17,7 +17,7 @@ from collections import deque
 from typing import Any, Callable
 
 from .. import jobs, paths
-from ..commands import CMD_ALIASES, CMD_SPEC, HELP
+from ..commands import CMD_ALIASES, CMD_SPEC, render_help
 from ..config import load_config
 from ..ipc import Mpv
 from ..plays import load_plays, load_resume
@@ -460,7 +460,8 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         if cmd in ("s", "status"):
             self.show_status()
         elif cmd in ("help", "h"):
-            emit(HELP)
+            text = render_help(arg)
+            emit(text if text is not None else dim(f"no help section '{arg}' — try: playback, queue, dj, app"))
         elif cmd in ("quit", "exit", "quit!", "exit!") and not from_dj:
             if cmd.endswith("!"):
                 self.stopped_by_user = True

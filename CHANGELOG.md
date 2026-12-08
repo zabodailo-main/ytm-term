@@ -53,6 +53,9 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - New config key `ipc_timeout` (default `1.0` s) for mpv IPC requests.
 
 ### Changed
+- **Help output:** `help` is rebuilt from structured `HELP_SECTIONS`: one command per line, aligned usage
+  column, descriptions wrapped to the terminal width (long usages put the description below), grouped
+  sections. New `help playback|queue|dj|app` shows a single section.
 - **Package layout (Stage 3):** the ~4,200-line `ytm-term` script is split into the `ytmterm/` package;
   `ytm-term` is now a 12-line launcher (works through symlinks, so `install.sh` is unchanged). No behavior,
   command, config or file-format change. Modules: `paths`, `config`, `tools` (binary discovery), `term`
@@ -95,6 +98,8 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `Mpv.connect()` leaked a socket file descriptor when the socket file existed but mpv was gone.
 
 ### Tests
+- **Help:** `HelpRenderTest` in `tests/test_commands.py` (suite total 190): every `CMD_SPEC` command is
+  documented, rows align and fit the width, long usages wrap, `help <section>` dispatch.
 - **Stage 5 companion:** `tests/test_companion.py` (16 tests; suite total 186): `[RECENT]` order, dedupe,
   limit, off/empty, skip marks, presence in chat/up-next/radio prompts; skip detection (`n` within 30 s,
   not after, never `b`); budget warnings at 80%/100% once, automatic calls paused, explicit calls warned,
@@ -135,6 +140,7 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stderr files. `FakeMpvServer` gained a `delay` knob, and the suite runs clean with `-W error::ResourceWarning`.
 
 ### Docs
+- README: `help [section]`. CONTRIBUTING: new commands go in `HELP_SECTIONS` (enforced by tests).
 - README: `tokens [budget …]`; `dj_recent` and `token_budget` config keys; a note on what the DJ sees.
 - README: `hist`, `dedupe`, new `pl` subcommands and radio size in Commands; `radio_size`,
   `radio_skip_recent`, `resume_min` in Config; history/resume files in Notes. CONTRIBUTING: new modules and

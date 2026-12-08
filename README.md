@@ -54,6 +54,7 @@ If something is already playing (for example, started by the agent skill), `ytm-
 | `pl` · `save <name>` · `load\|pl add\|pl rm\|pl show <name\|N>` · `pl rename <name\|N> <new>` | local saved playlists with cached chapter splits & shuffle order (0 tokens) |
 | `pl import <file\|playlist URL> [name]` · `pl export <name\|N> [file\|dir]` | import M3U / URL lists / YouTube or YT Music playlists (saved, not played); export as M3U (default `./<name>.m3u`) |
 | `hist [N\|clear]` | recently played tracks, newest first (type `N` to replay); long items resume where you left off |
+| `help [playback\|queue\|dj\|app]` | grouped command reference (or one section) |
 | `?` · `<cmd> ?` · `Tab` | show available commands or options for `<cmd>` · autocomplete commands, subcommands & saved playlists |
 | `s` / Enter | status line |
 

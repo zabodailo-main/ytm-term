@@ -6,7 +6,8 @@
    - Add an entry under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) (Added / Changed / Fixed / Removed / Tests / Docs).
    - Update `README.md` for any user-visible change: commands, config keys, files, and behavior.
      The startup tips are generated from the README `Commands` table, so keep that table accurate.
-   - Update `HELP` / `CMD_SPEC` in `ytmterm/commands.py` when adding or changing commands.
+   - Update `HELP_SECTIONS` / `CMD_SPEC` in `ytmterm/commands.py` when adding or changing commands
+     (`HelpRenderTest` fails if a `CMD_SPEC` command is missing from the help).
 2. **Every feature or fix extends the test suite.**
    - New behavior requires tests that fail without the change.
    - Bug fixes require a regression test that reproduces the bug.
@@ -37,7 +38,7 @@
 | `ytmterm/text.py` | Pure parsing/formatting helpers (`parse_seek`, `parse_desc_tracks`, `video_id`, `parse_json`, ...) |
 | `ytmterm/plays.py`, `playlist_io.py` | Play log and resume store (`plays.jsonl`, `resume.json`); M3U/URL-list import/export |
 | `ytmterm/notes.py`, `ipc.py`, `jobs.py` | Notes cache, `Mpv` JSON-IPC client, background `Job` |
-| `ytmterm/commands.py` | `HELP`, `CMD_SPEC`, command aliases (help text and Tab completion) |
+| `ytmterm/commands.py` | `HELP_SECTIONS`/`render_help`, `CMD_SPEC`, command aliases (help text and Tab completion) |
 | `ytmterm/youtube.py`, `player.py` | yt-dlp search and ranking; mpv launch/replace |
 | `ytmterm/doctor.py`, `cli.py` | `--doctor`; argument parsing, `--helper`, `main()` |
 | `ytmterm/app/__init__.py` | `App`: event loop, input, status, `dispatch` |

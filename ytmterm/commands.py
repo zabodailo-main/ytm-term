@@ -2,38 +2,105 @@
 
 from __future__ import annotations
 
+import shutil
+import textwrap
 
-from .term import bold
+from .term import bold, cyan, dim
 
 
-HELP = f"""{bold('Playback (local, 0 tokens)')}
-  play <query|url>   search + queue top 5        album <query>   one chaptered full-album video
-  radio [yt|dj] [N] [q]  build an N-track radio (default 18; from current queue or seed/prompt)
-  add <query|N>      append to queue             search <query>  list 5 results, then type 1-5
-  t | pause | resume toggle / pause / resume     n | b           next / previous queue item
-  ] | [  | ch N      next / prev / jump chapter  ch list         list chapters
-  . | ,  | > | < [N] seek ±15s (or ±Ns) · seek X  = | - [N] | v [X]  vol ±5/char (===, ---) / set 0-130
-  q | ls  | jump N   show queue (then type N or 'jump N' to play)  rm N | shuffle | unshuffle | dedupe
-  pl [save|load|add|rm|show|rename]  local saved playlists ('save <name>' / 'load <name|N>', 0 tok)
-  pl import <file|url> [name] · pl export <name|N> [file]   M3U / URL list / YouTube playlist
-  hist [N|clear]     recently played (type N to replay); long items resume where you left off
-  m | mute | speed X | loop file|all|off         stop            stop playback
-  s | <enter>        status line
-{bold('Companion (agy, costs tokens)')}
-  <anything else>    talk to the DJ (recommendations, questions, "play something like …")
-  ?<text>            force a DJ request even if it looks like a command
-  info | info!       liner-notes card for current track (cached / refresh)
-  session on|off     cards on every track/chapter change
-  continue yt|dj|off end-of-queue up-next & auto-play option 1 (yt = 0-tok Mix, default)
-  opt [N]            show or choose continuation option N (1 = default)
-  web on|off         allow the DJ to verify facts with search_web
-  autoclean on|off   auto-delete agy -p conversations after saving transcript locally
-  models | model [N|id]  list numbered models to pick from, or switch directly
-  tokens [budget N|off]  show token usage / set a session budget (e.g. 'tokens budget 50k')
-  log [N|all|list|hist|clean|id]  full agy session log (Ctrl+O style) or clean leftover IDs
-  {bold('App')}
-  ? | <cmd> ? | Tab  show available commands/options | autocomplete commands & args
-  help | quit (music keeps playing) | quit! (stop music and quit) | Ctrl-C cancels a DJ call"""
+# (section key, title, note, [(usage, description), ...]); rendered by `render_help`
+HELP_SECTIONS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
+    ("playback", "Playback", "local, 0 tokens", [
+        ("play <query|url>", "search YouTube and queue the top 5"),
+        ("album <query>", "play one chaptered full-album video"),
+        ("search <query>", "list 5 results, then type 1-5 to play"),
+        ("add <query|N>", "append to the queue"),
+        ("radio [yt|dj] [N] [q]", "build an N-track radio (default 18) from the queue or a seed/prompt"),
+        ("t · pause · resume", "toggle / pause / resume"),
+        ("n · b", "next / previous queue item"),
+        ("] · [ · ch N", "next / previous / jump to chapter"),
+        ("ch list", "list chapters"),
+        (". · , · > · < [N]", "seek ±15 s (or ±N s)"),
+        ("seek X", "seek to a position (e.g. 'seek 1:30')"),
+        ("= · - [N] · v [X]", "volume ±5 per char ('===', '---') / set 0-130"),
+        ("m · mute", "toggle mute"),
+        ("speed X", "playback speed"),
+        ("loop file|all|off", "repeat the current item / whole queue"),
+        ("stop", "stop playback"),
+        ("s · <enter>", "status line"),
+    ]),
+    ("queue", "Queue, history & playlists", "local, 0 tokens", [
+        ("q · ls", "show the queue (then type N to play it)"),
+        ("jump N", "play queue item N"),
+        ("rm N", "remove queue item N"),
+        ("shuffle · unshuffle", "shuffle all tracks / restore natural order"),
+        ("dedupe", "remove repeated sources from the queue"),
+        ("hist [N|clear]", "recently played (type N to replay); long items resume where you left off"),
+        ("pl · playlists", "list saved playlists"),
+        ("pl save <name>", "save the current queue"),
+        ("pl load|add <name|N>", "replace the queue with / append a playlist"),
+        ("pl show <name|N>", "list a playlist's tracks without loading it"),
+        ("pl rename <name|N> <new>", "rename a playlist"),
+        ("pl rm <name|N>", "delete a playlist"),
+        ("pl import <file|url> [name]", "import M3U / URL list / YouTube playlist"),
+        ("pl export <name|N> [file]", "export as M3U"),
+    ]),
+    ("dj", "DJ", "agy, costs tokens", [
+        ("<anything else>", 'talk to the DJ (ideas, questions, "play something like …")'),
+        ("?<text>", "force a DJ request even if it looks like a command"),
+        ("info · info!", "liner-notes card for the current track (cached / refresh)"),
+        ("session on|off", "a card on every track/chapter change"),
+        ("continue yt|dj|off", "end-of-queue up-next; auto-plays option 1 (yt = 0-token Mix)"),
+        ("opt [N]", "show or choose up-next option N"),
+        ("web on|off", "let the DJ verify facts with web search"),
+        ("autoclean on|off", "delete agy conversations after saving the transcript locally"),
+        ("models · model [N|id]", "list models / switch model"),
+        ("tokens [budget N|off]", "token usage / session budget (e.g. 'tokens budget 50k')"),
+        ("log [N|all|list|hist|clean|id]", "DJ call log and transcripts"),
+    ]),
+    ("app", "App", "", [
+        ("?  ·  <cmd> ?", "available commands / options for a command"),
+        ("Tab", "autocomplete commands and arguments"),
+        ("help [playback|queue|dj|app]", "this help, or one section"),
+        ("quit · quit!", "quit (music keeps playing) / stop music and quit"),
+        ("Ctrl-C", "cancel a running DJ call"),
+    ]),
+]
+
+USAGE_COL = (30, 22)  # usage column on wide (>= 90 cols) / narrow terminals; longer usages wrap below
+
+
+def render_help(section: str = "", width: int | None = None) -> str | None:
+    """Render HELP_SECTIONS (or one section) as aligned, wrapped rows; None if `section` is unknown."""
+    if width is None:
+        width = shutil.get_terminal_size((100, 24)).columns
+    width = max(50, min(width, 110))
+    key = section.strip().lower()
+    picked = [sec for sec in HELP_SECTIONS if not key or sec[0] == key or sec[1].lower().startswith(key)]
+    if not picked:
+        return None
+    col = USAGE_COL[0] if width >= 90 else USAGE_COL[1]
+    pad = 2 + col + 2
+    out: list[str] = []
+    for _, title, note, rows in picked:
+        if out:
+            out.append("")
+        out.append(bold(title) + (dim(f"  ({note})") if note else ""))
+        for usage, desc in rows:
+            lines = textwrap.wrap(desc, max(20, width - pad)) or [""]
+            if len(usage) > col:
+                out.append("  " + cyan(usage))
+                out.extend(" " * pad + ln for ln in lines)
+            else:
+                out.append("  " + cyan(usage.ljust(col)) + "  " + lines[0])
+                out.extend(" " * pad + ln for ln in lines[1:])
+    if not key:
+        out.append("")
+        out.append(dim("'help <section>': one section · '<cmd> ?': options"))
+    return "\n".join(out)
+
+
+HELP = render_help(width=100) or ""
 
 CMD_SPEC: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "play": ("play <query|url>", "search YouTube and queue top 5", ()),
@@ -77,8 +144,8 @@ CMD_SPEC: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "models": ("models", "list available agy models", ()),
     "model": ("model [<N|id>|list]", "show or switch agy model", ("list",)),
     "log": ("log [N|all|list|hist|clean|id]", "inspect saved DJ transcripts", ("list", "all", "hist", "clean")),
+    "help": ("help [playback|queue|dj|app]", "show all commands, or one section", ("playback", "queue", "dj", "app")),
     "tokens": ("tokens [budget <N|Nk|off>]", "show session DJ token usage / set a session budget", ("budget",)),
-    "help": ("help", "show full command reference", ()),
     "quit": ("quit", "exit ytm-term (music keeps playing)", ()),
     "quit!": ("quit!", "exit ytm-term and stop music", ()),
 }

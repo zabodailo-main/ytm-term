@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -237,3 +238,47 @@ class ConfigTest(IsolatedCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HelpRenderTest(IsolatedCase):
+    @staticmethod
+    def plain(text: str) -> list[str]:
+        return re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()
+
+    def test_every_command_is_documented(self) -> None:
+        words: set[str] = set()
+        for _, _, _, rows in yt.HELP_SECTIONS:
+            for usage, _ in rows:
+                words |= set(re.split(r"[\s·|]+", usage))
+        self.assertEqual(sorted(k for k in yt.CMD_SPEC if k not in words), [])
+
+    def test_rows_aligned_and_within_width(self) -> None:
+        for width, col in ((100, 30), (64, 22)):
+            lines = self.plain(yt.render_help(width=width))
+            self.assertTrue(all(len(ln) <= width for ln in lines), width)
+            short_rows = [(u, d) for _, _, _, rows in yt.HELP_SECTIONS for u, d in rows if len(u) <= col]
+            self.assertGreater(len(short_rows), 30)
+            for usage, desc in short_rows:  # description starts in the same column on every short-usage row
+                prefix = "  " + usage.ljust(col) + "  "
+                self.assertTrue(any(ln.startswith(prefix) and desc.startswith(ln[len(prefix):].split()[0])
+                                    for ln in lines), usage)
+
+    def test_long_usage_wraps_description_below(self) -> None:
+        lines = self.plain(yt.render_help("dj", width=64))
+        i = next(i for i, ln in enumerate(lines) if ln.strip().startswith("log ["))
+        self.assertEqual(lines[i + 1].strip(), "DJ call log and transcripts")
+        self.assertTrue(lines[i + 1].startswith(" " * 26))
+
+    def test_sections_and_dispatch(self) -> None:
+        self.assertEqual(self.plain(yt.render_help("dj"))[0], "DJ  (agy, costs tokens)")
+        self.assertIsNone(yt.render_help("nope"))
+        app = self.make_app()
+        with mock.patch.object(app, "run_agy") as ra:
+            app.handle_line("help queue")
+            app.handle_line("help nope")
+        ra.assert_not_called()
+        out = self.output()
+        self.assertIn("Queue, history & playlists", out)
+        self.assertNotIn("Playback", out)
+        self.assertIn("no help section 'nope'", out)
+
