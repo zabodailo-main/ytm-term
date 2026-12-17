@@ -189,5 +189,23 @@ class ProbeTargetsTest(QueueCase):
         self.assertIn("fffffffffff", self.app.probed_urls)
 
 
+class StatusLineChaptersTest(QueueCase):
+    def test_status_line_shows_native_chapter_song_name_without_chapter_list(self) -> None:
+        self.srv._set_pos(1)
+        self.srv._set("chapter", 1)
+        self.app.show_status()
+        self.assertIn("Album B · ch 2/3 Track 2 · 1:40/6:40", self.output())
+        self.assertEqual(self.app.card_key(self.app.mpv.props())[0], f"yt_{B}_ch1")
+
+    def test_status_line_shows_virtual_description_chapter_song_name(self) -> None:
+        self.srv.items[1]["chapters"] = []
+        self.srv.chapter = None
+        self.srv._set_pos(1)
+        self.srv.props["time-pos"] = 120.0
+        self.app.url_chapters[B]["virtual"] = True
+        self.app.show_status()
+        self.assertIn("Album B · ch 2/3 Track 2 · 2:00/6:40", self.output())
+
+
 if __name__ == "__main__":
     unittest.main()

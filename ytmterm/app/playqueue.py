@@ -39,17 +39,20 @@ class QueueMixin:
     def _active_chapters(self, p: dict[str, Any]) -> tuple[int | None, int, str | None, list[dict[str, Any]], bool]:
         """Return (cur_idx, count, cur_title, items, is_virtual) for native or description chapters."""
         chl = p.get("chapter-list") or []
-        dur = p.get("duration")
-        if isinstance(chl, list) and len(chl) > 1:
-            cur_ch = p.get("chapter")
-            cur_title = p.get("chapter-metadata/title")
-            if not cur_title and isinstance(cur_ch, int) and 0 <= cur_ch < len(chl):
-                cur_title = chl[cur_ch].get("title")
-            return cur_ch if isinstance(cur_ch, int) else None, len(chl), cur_title, chl, False
+        chs = p.get("chapters")
         path = p.get("path")
         entry = self.url_chapters.get(self._meta_key(str(path))) if path else None
         items = (entry or {}).get("items") or []
-        if entry and entry.get("virtual") and len(items) > 1:
+        has_chl = isinstance(chl, list) and len(chl) > 1
+        if has_chl or (isinstance(chs, int) and chs > 1):
+            src_items = chl if has_chl else (items if (entry and not entry.get("virtual")) else [])
+            count = len(chl) if has_chl else int(chs)
+            cur_ch = p.get("chapter")
+            cur_title = p.get("chapter-metadata/title")
+            if not cur_title and isinstance(cur_ch, int) and 0 <= cur_ch < len(src_items):
+                cur_title = src_items[cur_ch].get("title")
+            return cur_ch if isinstance(cur_ch, int) else None, count, cur_title, src_items, False
+        if len(items) > 1:
             pos = p.get("time-pos")
             cur_idx = 0
             if isinstance(pos, (int, float)):

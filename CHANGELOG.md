@@ -103,6 +103,9 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `DJ unavailable: agy not found …`.
 
 ### Fixed
+- The status line (`s` / `<Enter>` / transition announcements) and `info` liner-notes `card_key` omitted the
+  active track/chapter name on albums with native YouTube chapters (`STATUS_PROPS` queries `chapter`, `chapters` and
+  `chapter-metadata/title` without `chapter-list`, which `_active_chapters` previously ignored).
 - A slow mpv reply (IPC timeout) was treated as a dead connection and the player was reported as stopped.
   It now yields a partial result and keeps the connection. Late replies are discarded by `request_id`.
 - `Mpv.connect()` leaked a socket file descriptor when the socket file existed but mpv was gone.

@@ -365,7 +365,7 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
         parts = [cyan("♪ ") + bold(short(p.get("media-title") or p.get("path"), 70))]
         ch, chs, ch_title, _, _ = self._active_chapters(p)
         if isinstance(ch, int) and isinstance(chs, int) and chs > 0:
-            parts.append(magenta(f"ch {ch + 1}/{chs}") + " " + short(ch_title or "", 40))
+            parts.append(magenta(f"ch {ch + 1}/{chs}") + (" " + bold(short(ch_title, 45)) if ch_title else ""))
         parts.append(f"{fmt_time(p.get('time-pos'))}/{fmt_time(p.get('duration'))}")
         pos, cnt = p.get("playlist-pos"), p.get("playlist-count")
         if isinstance(pos, int) and isinstance(cnt, int) and cnt > 1:
