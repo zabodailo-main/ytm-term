@@ -148,11 +148,15 @@ class ReplMixin:
                 cands = [pl_rec["_path"].stem for pl_rec in self._read_playlists()]
             elif cmd == "radio" and sub == "mode":
                 cands = ["yt", "dj"]
+            elif cmd == "dedupe" and sub == "mode":
+                cands = ["local", "dj"]
 
         matches = [c for c in cands if c.startswith(text)]
-        if len(matches) == 1 and arg_idx == 1 and cmd == "pl" and matches[0] in (
-                "save", "load", "add", "rm", "show", "rename", "import", "export"):
-            return [matches[0] + " "]
+        if len(matches) == 1 and arg_idx == 1:
+            if cmd == "pl" and matches[0] in ("save", "load", "add", "rm", "show", "rename", "import", "export"):
+                return [matches[0] + " "]
+            if cmd in ("radio", "dedupe") and matches[0] == "mode":
+                return ["mode "]
         return matches
 
     def _current_setting_note(self, cmd: str) -> str:
@@ -163,6 +167,8 @@ class ReplMixin:
             return f"current: {cur}"
         if cmd == "radio":
             return f"default: {self._radio_mode()}"
+        if cmd == "dedupe":
+            return f"default: {self._dedupe_mode()}"
         if cmd == "session":
             return f"current: {'on' if self.cfg.get('session') else 'off'}"
         if cmd == "continue":
@@ -215,6 +221,8 @@ class ReplMixin:
                 lines.append(dim("  playlists:   (none saved yet — use 'pl save <name>')"))
         elif cmd == "radio" and sub == "mode":
             lines.append("  options:     yt (YouTube Mix, 0 tokens) | dj (AI-curated)")
+        elif cmd == "dedupe" and sub == "mode":
+            lines.append("  options:     local (0 tokens, default) | dj (AI full-queue duplicate scan)")
         elif cmd in ("jump", "rm"):
             if not self._comp_queue and self.mpv.ensure():
                 self._sync_queue()

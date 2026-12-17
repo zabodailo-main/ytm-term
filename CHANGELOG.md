@@ -25,6 +25,16 @@ where applicable (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   starts (`↻ resumed at mm:ss`; `seek 0` restarts). Playing it to the end clears the point; an explicit
   chapter jump or `hist` replay does not resume. Stored in `resume.json` (newest 100).
 - **`dedupe` (Stage 4):** removes repeated sources from the queue, keeping the playing one (else the first).
+- **`dedupe [local|dj]` removes repeated songs (local 0-token & AI DJ):**
+  - `dedupe` / `dedupe local` (0 tokens, default): removes the same video queued twice, a second upload of the same
+    album (`Skee Mask - Compro · Cerroverb` vs `Skee Mask : Compro · 01. Cerroverb`), or a standalone single duplicating
+    an album chapter (durations within 8 s or 3%).
+  - `dedupe dj` (`dedupe mode local|dj` or `"dedupe": "dj"` in `config.json`): sends the entire flattened queue to
+    `agy -p` (`ytm-dj-noweb`) to spot fuzzy duplicate recordings across messy titles/transliterations/uploads and returns
+    `>> drop <ranges> -- <kept>: <reason>` pointers that Python maps by stable `(id, ch)` keys, protecting the playing
+    item and deleting the redundant tracks/uploads immediately.
+  - Both DJ agent definitions document `>> dedupe [local|dj]` and remind the DJ that `[PLAYER]` only shows a 12-item
+    queue window.
 - **Playlist commands (Stage 4):** `pl show <name|N>` (sources, durations, chapter counts, without loading),
   `pl rename <name|N> <new>` (refuses to overwrite another playlist), `pl export <name|N> [file|dir]`
   (extended M3U, default `./<name>.m3u`), `pl import <file|YouTube playlist URL> [name]` (M3U/M3U8, plain URL

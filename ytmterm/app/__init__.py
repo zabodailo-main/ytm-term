@@ -234,7 +234,7 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
             os.write(self.wake_w, b"x")
 
     def on_ctrl_c(self) -> None:
-        agy_jobs = [j for j in self.jobs if j.kind in ("chat", "card", "shortlist")]
+        agy_jobs = [j for j in self.jobs if j.kind in ("chat", "card", "shortlist", "dedupe")]
         if agy_jobs:
             for j in agy_jobs:
                 j.kill()
@@ -543,8 +543,14 @@ class App(ReplMixin, PlaybackMixin, QueueMixin, PlaylistsMixin, DjMixin, RadioMi
             self.remove_queue(int(arg))
         elif cmd in ("hist", "history"):
             self.show_history(arg)
-        elif cmd == "dedupe" and not arg:
-            self.dedupe_queue()
+        elif cmd == "dedupe":
+            low_arg = arg.lower()
+            if low_arg in ("", "go", "local", "dj", "mode", "mode local", "mode dj"):
+                self.handle_dedupe(low_arg)
+            elif not from_dj and len(arg.split()) >= 2:
+                return False
+            else:
+                emit(dim("usage: dedupe [local|dj] | dedupe mode <local|dj>"))
         elif cmd == "shuffle" and not arg:
             self.shuffle_queue()
         elif (cmd == "unshuffle" and not arg) or (cmd == "shuffle" and arg == "off"):

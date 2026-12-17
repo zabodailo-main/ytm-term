@@ -28,8 +28,9 @@ class DjMixin:
         emit(yellow(f"DJ unavailable: agy not found (install it or set 'agy' in {paths.CONFIG_PATH}). ")
              + dim("0-token commands still work: play, album, search, add, radio yt, continue yt, q, pl."))
 
-    def agy_argv(self, prompt: str) -> list[str]:
-        agent = "ytm-dj" if self.cfg["web"] else "ytm-dj-noweb"
+    def agy_argv(self, prompt: str, *, web: bool | None = None) -> list[str]:
+        use_web = self.cfg["web"] if web is None else web
+        agent = "ytm-dj" if use_web else "ytm-dj-noweb"
         return [self._agy_bin() or os.path.expanduser(str(self.cfg["agy"]) or "agy"), "--agent", agent, "--model", self.cfg["model"],
                 "--disable-slash-commands", "--output-format", "json",
                 "--print-timeout", str(self.cfg["print_timeout"]), "-p", prompt]
@@ -189,7 +190,7 @@ class DjMixin:
         return bool(budget) and self.tok_total >= budget
 
     def run_agy(self, kind: str, prompt: str, on_text: Callable[[str], None], note: str,
-                _retried_model: bool = False, auto: bool = False) -> None:
+                _retried_model: bool = False, auto: bool = False, web: bool | None = None) -> None:
         """Run one DJ request; `auto` marks calls the user didn't ask for (skipped once over budget)."""
         if self._agy_bin() is None:
             self._no_agy()
@@ -232,14 +233,15 @@ class DjMixin:
                     def fallback(models: list[tuple[str, str]]) -> None:
                         self.cfg["model"] = models[0][0]
                         emit(yellow(f"model '{old_m}' unavailable — switched to {models[0][0]}"))
-                        self.run_agy(kind, prompt, on_text, note, _retried_model=True, auto=auto)
+                        self.run_agy(kind, prompt, on_text, note, _retried_model=True, auto=auto, web=web)
 
                     self._fetch_models(fallback)
                     return
                 emit(red(f"DJ error: {short(err_msg, 300)}"))
                 return
             raw_resp = str(res.get("response") or "").strip()
-            self._record_dj_call(kind=kind, cid=cid, tokens=tok, duration=dur, prompt=prompt, response=raw_resp, steps=steps)
+            self._record_dj_call(kind=kind, cid=cid, tokens=tok, duration=dur, prompt=prompt, response=raw_resp,
+                                 steps=steps, web=web)
             if self.cfg.get("auto_clean") and cid:
                 self._clean_cids([cid], quiet=True)
             on_text(raw_resp)
@@ -247,7 +249,7 @@ class DjMixin:
             emit(dim(f"   · {tok / 1000:.1f}k tok · {dur:.1f}s · session {self.tok_total / 1000:.1f}k{cid_tag}"))
 
         try:
-            job = jobs.Job(kind, self.agy_argv(prompt), done, cwd=str(APP_DIR), merge_stderr=False)
+            job = jobs.Job(kind, self.agy_argv(prompt, web=web), done, cwd=str(APP_DIR), merge_stderr=False)
         except FileNotFoundError:
             self._no_agy()
             return
@@ -262,13 +264,13 @@ class DjMixin:
         return short(prompt.strip().splitlines()[0] if prompt.strip() else "", 60)
 
     def _record_dj_call(self, *, kind: str, cid: str, tokens: int, duration: float, prompt: str, response: str,
-                        steps: list[dict[str, Any]] | None = None) -> None:
+                        steps: list[dict[str, Any]] | None = None, web: bool | None = None) -> None:
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "kind": kind,
             "conversation_id": cid,
             "model": self.cfg["model"],
-            "web": bool(self.cfg["web"]),
+            "web": bool(self.cfg["web"] if web is None else web),
             "tokens": tokens,
             "duration": round(duration, 2),
             "summary": self._prompt_summary(prompt),

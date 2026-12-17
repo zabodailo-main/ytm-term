@@ -16,6 +16,7 @@ DEFAULTS: dict[str, Any] = {
     "session": False,  # Session Mode: liner-notes card on every transition
     "auto_continue": "yt",  # "yt" (YouTube Mix, 0 tokens) | "dj" (agy shortlist) | False
     "radio": "yt",  # default radio builder: "yt" (0 tokens) | "dj" (AI-curated)
+    "dedupe": "local",  # default dedupe mode: "local" (0 tokens) | "dj" (AI full-queue scan)
     "radio_size": 18,  # tracks per radio build (5-100); `radio N ...` overrides once
     "radio_skip_recent": 100,  # radio/up-next skip tracks among the last N plays (0 = this session only)
     "resume_min": 20,  # remember the position in items at least this many minutes long (0 = off)
@@ -41,6 +42,7 @@ CONFIG_SCHEMA: dict[str, tuple[str, Callable[[Any], bool]]] = {
     "auto_continue": ('"yt", "dj" or false',
                       lambda v: v is False or v is True or (isinstance(v, str) and v.lower() in ("yt", "dj", "off"))),
     "radio": ('"yt" or "dj"', lambda v: isinstance(v, str) and v.lower() in ("yt", "dj")),
+    "dedupe": ('"local" or "dj"', lambda v: isinstance(v, str) and v.lower() in ("local", "dj")),
     "radio_size": ("an integer 5-100", lambda v: isinstance(v, int) and not isinstance(v, bool) and 5 <= v <= 100),
     "radio_skip_recent": ("an integer >= 0", lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0),
     "resume_min": ("a number of minutes >= 0", lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0),

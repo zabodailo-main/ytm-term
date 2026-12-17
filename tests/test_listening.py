@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from helpers import IsolatedCase, yt, yurl
@@ -241,6 +242,102 @@ class DedupeTest(IsolatedCase):
         self.out.clear()
         app.dispatch("dedupe")
         self.assertIn("no duplicates", self.output())
+
+    def _album_queue(self):
+        """Two uploads of one album (chapters 'X Y Z' vs '01. X 02. Y 03. Z') plus an unrelated track."""
+        srv = self.start_server([{"filename": A}, {"filename": B}, {"filename": C}])
+        app = self.make_app()
+        for url, title, names in ((A, "Skee Mask - Compro", "XYZ"), (B, "Skee Mask : Compro", None)):
+            app._remember_meta(url, title=title, duration="15:00")
+            numbered = names is None
+            app.url_chapters[app._meta_key(url)] = {"virtual": True, "items": [
+                {"time": i * 300.0, "title": f"0{i + 1}. {n}" if numbered else n, "duration": "5:00"}
+                for i, n in enumerate("XYZ")]}
+            app.probed_urls.add(app._meta_key(url))
+        app._remember_meta(C, title="Other - Thing", duration="2:00")
+        return srv, app
+
+    def test_lookalike_upload_is_removed_immediately(self) -> None:
+        srv, app = self._album_queue()
+        app.dispatch("dedupe")
+        self.assertEqual([it["filename"] for it in srv.items], [A, C])
+        self.assertRegex(self.output(), r"Skee Mask : Compro: removed 3 repeated track\(s\) \(3-5, same as 0-2\)")
+        self.assertEqual(len(app._sync_queue()[0]), 4)  # 3 chapters of A + C
+        self.out.clear()
+        app.dispatch("dedupe")
+        self.assertIn("no duplicates", self.output())
+
+    def test_partial_lookalikes_remove_only_those_chapters(self) -> None:
+        srv, app = self._album_queue()
+        app.url_chapters[app._meta_key(B)]["items"].append({"time": 900.0, "title": "04. Bonus", "duration": "3:00"})
+        app.dispatch("dedupe")
+        self.assertEqual([it["filename"] for it in srv.items], [A, B, C])  # B keeps its unique 'Bonus' chapter
+        titles = [x["title"] for x in app._sync_queue()[0]]
+        self.assertEqual(sum("Compro" in t for t in titles), 4)
+        self.assertTrue(any("Bonus" in t for t in titles))
+
+    def test_dedupe_rejects_unknown_argument(self) -> None:
+        _, app = self._album_queue()
+        self.assertFalse(app.dispatch("dedupe my queue"))  # multi-word natural text falls through to DJ
+        self.assertTrue(app.dispatch("dedupe bogus"))
+        self.assertIn("usage: dedupe", self.output())
+
+    def test_dedupe_dj_sends_full_queue_and_removes_pointed_items(self) -> None:
+        srv, app = self._album_queue()
+        agy = write_tool(Path(self.tmp) / "agy", "pass")
+        app.cfg["agy"] = str(agy)
+        captured: dict = {}
+
+        def fake_run_agy(kind, prompt, on_text, note, **kw):
+            captured.update(kind=kind, prompt=prompt, web=kw.get("web"))
+            on_text(">> drop 3-5 -- 0-2: second upload of Skee Mask - Compro")
+
+        with mock.patch.object(app, "run_agy", side_effect=fake_run_agy):
+            app.dispatch("dedupe dj")
+        self.assertEqual(captured["kind"], "dedupe")
+        self.assertIs(captured["web"], False)
+        self.assertIn("0* | Skee Mask - Compro · X | 5:00", captured["prompt"])
+        self.assertIn("5 | Skee Mask : Compro · 03. Z | 5:00", captured["prompt"])
+        self.assertIn("6 | Other - Thing | 2:00", captured["prompt"])
+        self.assertEqual([it["filename"] for it in srv.items], [A, C])
+        self.assertRegex(self.output(), r"dj dedupe removed 3 duplicate track\(s\):\n\s+3-5 — second upload of Skee Mask - Compro \(3 track\(s\), kept 0-2\)")
+
+    def test_dedupe_dj_protects_playing_item_and_handles_nodupes_and_bad_output(self) -> None:
+        srv, app = self._album_queue()
+        agy = write_tool(Path(self.tmp) / "agy", "pass")
+        app.cfg["agy"] = str(agy)
+
+        with mock.patch.object(app, "run_agy", side_effect=lambda k, p, cb, n, **kw: cb("unparseable text")):
+            app.dispatch("dedupe dj")
+        self.assertIn("could not parse DJ response", self.output())
+        self.assertEqual(len(srv.items), 3)
+
+        self.out.clear()
+        with mock.patch.object(app, "run_agy", side_effect=lambda k, p, cb, n, **kw: cb(">> nodupes")):
+            app.dispatch("dedupe dj")
+        self.assertIn("no duplicates in queue", self.output())
+        self.assertEqual(len(srv.items), 3)
+
+        self.out.clear()
+        # Even if DJ mistakenly asks to drop index 0 (currently playing), index 0 is protected
+        with mock.patch.object(app, "run_agy", side_effect=lambda k, p, cb, n, **kw: cb(">> drop 0, 3 -- : bad drop")):
+            app.dispatch("dedupe dj")
+        vq, _ = app._sync_queue()
+        self.assertTrue(any(x["title"].endswith("· X") and x["id"] == srv.items[0]["id"] for x in vq))
+        self.assertFalse(any("01. X" in x["title"] for x in vq))
+
+    def test_dedupe_mode_switch_and_local_override(self) -> None:
+        _, app = self._album_queue()
+        app.dispatch("dedupe mode")
+        self.assertIn("dedupe default: local", self.output())
+        self.out.clear()
+        app.dispatch("dedupe mode dj")
+        self.assertEqual(app.cfg["dedupe"], "dj")
+        with mock.patch.object(app, "dedupe_queue_dj") as dj_fn, mock.patch.object(app, "dedupe_queue") as loc_fn:
+            app.dispatch("dedupe")
+            self.assertEqual(dj_fn.call_count, 1)
+            app.dispatch("dedupe local")
+            self.assertEqual(loc_fn.call_count, 1)
 
 
 # ───────────────────────────── playlists ────────────────────────────────────

@@ -50,7 +50,7 @@ If something is already playing (for example, started by the agent skill), `ytm-
 | `]` `[` `ch N` `ch list` | chapters |
 | `.` `,` `>` `<` `[N]` · `seek +30\|1:30` | seek ±15s (or ±Ns, unshifted `.` / `,`) |
 | `=` `-` `[N]` · `v`/`vol N` · `m`/`mute` · `speed X` · `loop file\|all\|off` | volume (unshifted `=` / `-`, repeatable e.g. `===` / `---` for ±5% per char, or `v 70`), mute, speed, loop track/chapter or queue |
-| `q` (`N` / `jump N`) `rm N` `shuffle` `unshuffle` `dedupe` `stop` | queue (chapters shown as items; type `N` or `jump N` to play), shuffle all, remove repeated sources, stop |
+| `q` (`N` / `jump N`) `rm N` `shuffle` `unshuffle` `dedupe [local\|dj]` `stop` | queue (chapters shown as items; type `N` or `jump N` to play), shuffle all, remove repeated songs (`local` = 0-tok default, `dj` = full-queue AI duplicate scan; `dedupe mode local\|dj`), stop |
 | `pl` · `save <name>` · `load\|pl add\|pl rm\|pl show <name\|N>` · `pl rename <name\|N> <new>` | local saved playlists with cached chapter splits & shuffle order (0 tokens) |
 | `pl import <file\|playlist URL> [name]` · `pl export <name\|N> [file\|dir]` | import M3U / URL lists / YouTube or YT Music playlists (saved, not played); export as M3U (default `./<name>.m3u`) |
 | `hist [N\|clear]` | recently played tracks, newest first (type `N` to replay); long items resume where you left off |
@@ -65,6 +65,7 @@ If something is already playing (for example, started by the agent skill), `ytm-
 | `info` / `info!` | liner-notes card for the current track (cached / refresh) |
 | `session on\|off` | a card on every track/chapter change |
 | `continue yt\|dj\|off` | end-of-queue shortlist & auto-play option 1 (`yt` = YouTube Mix at 0 tokens, default; `dj` = AI DJ; paused while `loop file\|all` is active) |
+| `dedupe dj` | full-queue AI duplicate scan (catches messy titles, transliterations, medley/single overlaps; playing item always protected) |
 | `opt [N]` | show or choose continuation option N (1 is the default) |
 | `web on\|off` | allow `search_web` fact checks (agent `ytm-dj` vs `ytm-dj-noweb`) |
 | `autoclean on\|off` | auto-delete temporary `agy -p` conversations after saving transcript locally (default `on`) |
@@ -89,7 +90,7 @@ Ctrl-C cancels a DJ call in progress. Ctrl-D quits.
 `~/.config/ytm-term/config.json` (all keys optional):
 
 ```json
-{ "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "auto_clean": true,
+{ "model": "gemini-4-hydrogen-low", "web": true, "session": false, "auto_continue": "yt", "radio": "yt", "dedupe": "local", "auto_clean": true,
   "history_turns": 4, "debounce": 1.2, "print_timeout": "120s", "ipc_timeout": 1.0,
   "mpv": "", "ytdlp": "", "agy": "", "socket": "", "ytm_ctl": "",
   "radio_size": 18, "radio_skip_recent": 100, "resume_min": 20, "dj_recent": 10, "token_budget": 0 }
