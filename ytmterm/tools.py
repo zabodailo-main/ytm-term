@@ -115,7 +115,7 @@ def sidecar_path(sock: str, suffix: str) -> str:
 
 def mpv_argv(mpv_spec: str, sock: str, ytdlp: str | None, urls: list[str]) -> list[str]:
     """Command line that starts a detached, audio-only mpv listening on `sock`."""
-    common = ["--no-video", "--really-quiet", f"--input-ipc-server={sock}",
+    common = ["--no-video", "--really-quiet", "--volume=50", f"--input-ipc-server={sock}",
               f"--log-file={sidecar_path(sock, '.log')}", "--ytdl=yes", "--ytdl-format=bestaudio/best"]
     if mpv_spec == "flatpak":
         sock_dir = os.path.dirname(sock)
